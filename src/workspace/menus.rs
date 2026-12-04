@@ -353,6 +353,11 @@ impl Workspace {
             let i = id.clone();
             e.push(item("Paste (Clipspace)", self.act(doc, move |w, d| w.paste_clipspace(d, &i))));
         }
+        // Native "Copy Image": fetched and decoded only when clicked, so a graph full of
+        // previews costs nothing.
+        if let Some(k) = doc.borrow().canvas.node_image(&id).filter(|k| !k.starts_with("live:")) {
+            e.push(item("Copy Image", self.act(doc, move |w, _| w.copy_image(&k))));
+        }
         e.push(Entry::Line);
         let s = ids.clone();
         e.push(item("Clone", self.act(doc, move |w, d| w.duplicate_nodes(d, &s))));
@@ -518,6 +523,26 @@ impl Workspace {
             }
         }
         self.edited(doc);
+    }
+
+    /// Put the full-size picture behind a `/view` key on the system clipboard.
+    fn copy_image(&self, key: &str) {
+        let Some(client) = self.client.borrow().clone() else { return };
+        let key = key.split('&').filter(|p| !p.starts_with("preview=")).collect::<Vec<_>>().join("&");
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            match gio::spawn_blocking(move || client.view_query(&key)).await {
+                Ok(Ok(bytes)) => match gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+                    Ok(t) => {
+                        me.root.clipboard().set_texture(&t);
+                        me.append_log("[image] copied to the clipboard");
+                    }
+                    Err(e) => me.append_log(&format!("[image] copy failed: {e}")),
+                },
+                Ok(Err(e)) => me.append_log(&format!("[image] copy failed: {e}")),
+                Err(_) => {}
+            }
+        });
     }
 
     fn paste_clipspace(&self, doc: &DocRef, id: &str) {

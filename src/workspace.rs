@@ -55,6 +55,8 @@ pub struct Workspace {
     run_doc: Rc<RefCell<Option<std::rc::Weak<RefCell<Doc>>>>>,
     /// Ctrl+F find bar.
     find: Rc<find::Find>,
+    /// Native D2 Progress Preview box (d2-nodes-comfyui).
+    d2: Rc<d2preview::D2>,
     /// Favourite workflow files (`workflows/.index.json`).
     bookmarks: Rc<RefCell<std::collections::HashSet<String>>>,
     temp_seq: Rc<std::cell::Cell<u32>>,
@@ -94,6 +96,7 @@ pub struct Workspace {
 }
 
 mod addnode;
+mod d2preview;
 mod ere;
 mod find;
 mod library;
@@ -105,7 +108,7 @@ mod reaper;
 mod session;
 mod settings;
 mod templates;
-mod tabmenu;
+pub(crate) mod tabmenu;
 
 use menus::{danger, item, item_i, Entry};
 
@@ -550,6 +553,8 @@ impl Workspace {
         canvas_overlay.add_overlay(&bar);
         let find = Rc::new(find::Find::new());
         canvas_overlay.add_overlay(&find.root);
+        let d2 = Rc::new(d2preview::D2::new());
+        canvas_overlay.add_overlay(&d2.root);
         canvas_pane.append(&canvas_overlay);
 
         let log = gtk::TextView::builder()
@@ -700,6 +705,17 @@ impl Workspace {
         count.set_numeric(true);
         count.set_digits(0);
         count.set_width_chars(2);
+        // Arrows move by a quarter step (typed values are whole), so `value-changed` can tell an
+        // arrow press from typing and apply `settings::batch_step` (ComfyUI doubles/halves).
+        count.adjustment().set_step_increment(0.25);
+        count.adjustment().set_page_increment(0.25);
+        count.connect_value_changed(|c| {
+            let v = c.value();
+            if v.fract() != 0.0 {
+                let prev = v.round();
+                c.set_value(settings::batch_step(prev, v > prev).clamp(1.0, 100.0));
+            }
+        });
         count.set_tooltip_text(Some("Batch count — copies of this prompt queued per Run"));
         let lora = gtk::Button::builder().icon_name("cg-application-x-addon-symbolic").tooltip_text("LoRA Manager").build();
         header.pack_start(&toggle);
@@ -943,6 +959,7 @@ impl Workspace {
             bottom,
             run_doc: Rc::default(),
             find,
+            d2: d2.clone(),
             bookmarks: Rc::default(),
             temp_seq: Rc::default(),
             online: Rc::default(),
@@ -978,6 +995,16 @@ impl Workspace {
                 }
             });
             canvas_overlay.add_controller(drag);
+        }
+        {
+            // D2 Progress Preview: a finished output opens in the lightbox (the extension's D2Lightbox).
+            let me = ws.clone();
+            let click = gtk::GestureClick::new();
+            click.connect_released(move |_, _, _, _| {
+                let items = me.d2.items.borrow().clone();
+                me.show_lightbox(&items, 0);
+            });
+            d2.picture().add_controller(click);
         }
         {
             let me = ws.clone();
@@ -1480,16 +1507,28 @@ impl Workspace {
             Some(p) => {
                 if let Some(sg) = d.wf.subgraphs.get_mut(p) {
                     graph_view::sync(&mut sg.graph, &nodes, &links, &groups);
+                    // The boundaries move like nodes; their rect is the saved `bounding`.
+                    for n in &nodes {
+                        let r = Some([n.pos.0, n.pos.1, n.size.0, n.size.1]);
+                        match n.io {
+                            Some(false) => sg.input_node = r,
+                            Some(true) => sg.output_node = r,
+                            None => {}
+                        }
+                    }
                 }
-                // A wire dropped on the Inputs node's trailing socket becomes a new input;
-                // one cut again takes the input (and the host node's socket) with it.
+                // A wire dropped on a boundary's trailing socket becomes a new input/output;
+                // one cut again takes it (and the host node's socket) with it.
                 graph_view::grow_inputs(&mut d.wf, p);
+                graph_view::grow_outputs(&mut d.wf, p);
                 if let Some(sg) = d.wf.subgraphs.get_mut(p) {
                     graph_view::sync_io(sg);
                 }
                 graph_view::prune_inputs(&mut d.wf, p);
+                graph_view::prune_outputs(&mut d.wf, p);
             }
         }
+        graph_view::fit_instance_outputs(&mut d.wf);
     }
 
     fn set_dirty(&self, doc: &DocRef, dirty: bool) {
@@ -1745,6 +1784,7 @@ impl Workspace {
             row.connect_activated(move |_| {
                 if act.is_empty() { me.open_job_workflow(&pid) } else { me.show_lightbox(&act, 0) }
             });
+            let imgs_all = run.images.clone();
             let (me2, id2, imgs, pic) = (self.clone(), run.prompt_id.clone(), items.clone(), first.cloned());
             let more = gtk::Button::builder()
                 .icon_name("cg-view-more-symbolic")
@@ -1770,6 +1810,8 @@ impl Workspace {
                     let (me4, i4) = (me2.clone(), img);
                     entries.push(item_i("cg-folder-symbolic", "Open Item Location", true, move || me4.open_item_location(&i4)));
                 }
+                entries.push(menus::Entry::Line);
+                entries.push(me2.delete_run_entry(&id2, &imgs_all));
                 let (w, h) = (b.width() as f64, b.height() as f64);
                 me2.show_menu(b, w, h, entries);
             });
@@ -1786,18 +1828,20 @@ impl Workspace {
                 row.add_controller(drag);
             }
             // Right click anywhere on the row: the two picture actions, where the pointer is.
-            if let Some(img) = first.cloned() {
-                let (me3, row2) = (self.clone(), row.clone());
+            {
+                let (me3, row2, img, pid, all) = (self.clone(), row.clone(), first.cloned(), run.prompt_id.clone(), run.images.clone());
                 let click = gtk::GestureClick::new();
                 click.set_button(3);
-                click.connect_pressed(move |g, _, x, y| {
-                    let (a, b) = (me3.clone(), img.clone());
-                    let (c2, d2) = (me3.clone(), img.clone());
-                    let entries = vec![
-                        item_i("cg-view-grid-symbolic", "Open in New Workflow", true, move || a.open_image_in_new_workflow(&b)),
-                        item_i("cg-folder-symbolic", "Open Item Location", true, move || c2.open_item_location(&d2)),
-                    ];
-                    let _ = g;
+                click.connect_pressed(move |_, _, x, y| {
+                    let mut entries = Vec::new();
+                    if let Some(img) = img.clone() {
+                        let (a, b) = (me3.clone(), img.clone());
+                        let (c2, d2) = (me3.clone(), img);
+                        entries.push(item_i("cg-view-grid-symbolic", "Open in New Workflow", true, move || a.open_image_in_new_workflow(&b)));
+                        entries.push(item_i("cg-folder-symbolic", "Open Item Location", true, move || c2.open_item_location(&d2)));
+                        entries.push(menus::Entry::Line);
+                    }
+                    entries.push(me3.delete_run_entry(&pid, &all));
                     me3.show_menu(&row2, x, y, entries);
                 });
                 row.add_controller(click);
@@ -1839,6 +1883,56 @@ impl Workspace {
                 Err(_) => {}
             }
         });
+    }
+
+    /// "Delete from Disk": the finished run's files are removed for good (after a confirmation)
+    /// and the run leaves the queue list. Comfy-GNOME only — the web UI has no such item.
+    fn delete_run_entry(&self, prompt_id: &str, images: &[api::OutputImage]) -> menus::Entry {
+        let (me, id, imgs) = (self.clone(), prompt_id.to_owned(), images.to_vec());
+        menus::danger(if imgs.len() > 1 { "Delete Files from Disk…" } else { "Delete File from Disk…" }, move || {
+            let (me, id, imgs) = (me.clone(), id.clone(), imgs.clone());
+            let body = if imgs.is_empty() { "This run has no files; it is only removed from the list.".to_owned() } else { format!("{} cannot be recovered.", imgs.iter().map(|i| i.filename.as_str()).collect::<Vec<_>>().join(", ")) };
+            let dlg = adw::AlertDialog::builder().heading("Delete permanently?").body(body).close_response("cancel").build();
+            dlg.add_response("cancel", "Cancel");
+            dlg.add_response("delete", "Delete");
+            dlg.set_response_appearance("delete", adw::ResponseAppearance::Destructive);
+            let win = me.root.root().and_downcast::<gtk::Window>();
+            dlg.choose(win.as_ref(), gio::Cancellable::NONE, move |r| {
+                if r.as_str() == "delete" {
+                    me.delete_run(&id, &imgs);
+                }
+            });
+        })
+    }
+
+    fn delete_run(&self, prompt_id: &str, images: &[api::OutputImage]) {
+        let root = self.root_dir.borrow().clone();
+        if root.is_none() && !images.is_empty() {
+            return self.append_log("[queue] no ComfyUI folder known — set it in Settings");
+        }
+        for img in images {
+            // Only the output/temp folders, and never a path that climbs out of them.
+            let kind = if img.kind.is_empty() { "output" } else { img.kind.as_str() };
+            let rel = std::path::Path::new(&img.subfolder).join(&img.filename);
+            let safe = matches!(kind, "output" | "temp") && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)));
+            let path = root.as_ref().unwrap().join(kind).join(&rel);
+            match safe.then(|| std::fs::remove_file(&path)) {
+                Some(Ok(())) => self.append_log(&format!("[queue] deleted {}", path.display())),
+                Some(Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Some(Err(e)) => return self.append_log(&format!("[queue] could not delete {}: {e}", path.display())),
+                None => return self.append_log(&format!("[queue] refused to delete {}", img.filename)),
+            }
+        }
+        self.history.borrow_mut().retain(|h| h.prompt_id != prompt_id);
+        self.refresh_queue();
+        if let Some(client) = self.client.borrow().clone() {
+            let (me, id) = (self.clone(), prompt_id.to_owned());
+            glib::spawn_future_local(async move {
+                if let Ok(Err(e)) = gio::spawn_blocking(move || client.delete_history(&[id])).await {
+                    me.append_log(&format!("[history] {e}"));
+                }
+            });
+        }
     }
 
     /// Drop one pending prompt from the queue.
@@ -1937,7 +2031,7 @@ impl Workspace {
     }
 
     /// Decode image bytes (PNG/JPEG) and put them in the Preview tab.
-    fn show_image(&self, bytes: Vec<u8>, caption: &str) {
+    fn show_image(&self, bytes: Vec<u8>, caption: &str) -> Option<gtk::gdk::Texture> {
         let bytes = glib::Bytes::from_owned(bytes);
         match gtk::gdk::Texture::from_bytes(&bytes) {
             Ok(tex) => {
@@ -1947,9 +2041,49 @@ impl Workspace {
                 self.preview.set_visible(true);
                 self.preview_empty.set_visible(false);
                 self.bottom.set_visible_child_name("preview");
+                Some(tex)
             }
-            Err(e) => self.append_log(&format!("[preview] {caption}: {e}")),
+            Err(e) => {
+                self.append_log(&format!("[preview] {caption}: {e}"));
+                None
+            }
         }
+    }
+
+    /// D2 Progress Preview on `execution_success`: the run's first output image, clickable.
+    fn d2_success(&self, prompt_id: &str) {
+        if !self.d2.active() || !self.d2.new_prompt(prompt_id) {
+            return;
+        }
+        let Some(client) = self.client.borrow().clone() else { return };
+        let (me, id) = (self.clone(), prompt_id.to_owned());
+        glib::spawn_future_local(async move {
+            let got = gio::spawn_blocking(move || {
+                let e = client.history_entry(&id)?.ok_or("not in history")?;
+                let items: Vec<(String, String)> = e
+                    .images
+                    .iter()
+                    .filter(|i| api::media_kind(&i.filename) == api::Kind::Image)
+                    .map(|i| (i.filename.clone(), i.query()))
+                    .collect();
+                let first = items.first().map(|i| client.view_query(&i.1)).transpose()?;
+                Ok::<_, String>((items, first))
+            })
+            .await;
+            match got {
+                Ok(Ok((items, Some(bytes)))) => {
+                    let tex = gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok();
+                    me.d2.show(tex.as_ref(), true);
+                    *me.d2.items.borrow_mut() = if tex.is_some() { items } else { Vec::new() };
+                }
+                Ok(Ok((_, None))) => me.d2.show(None, false),
+                Ok(Err(e)) => {
+                    me.append_log(&format!("[d2 preview] {e}"));
+                    me.d2.show(None, false);
+                }
+                Err(_) => {}
+            }
+        });
     }
 
     /// Paint a live sampler frame on the node the backend says is displaying it.
@@ -1960,6 +2094,8 @@ impl Workspace {
         let key = format!("live:{id}");
         let canvas = doc.borrow().canvas.clone();
         canvas.put_image(&key, bytes);
+        // Remembered like a real output, so a re-render (bypass, edit…) restores the frame.
+        doc.borrow_mut().outputs.insert(id.to_owned(), vec![key.clone()]);
         canvas.set_node_images(id, vec![key]);
     }
 
@@ -2376,6 +2512,22 @@ impl Workspace {
         self.open_doc(file, wf, false);
     }
 
+    fn handle_canvas_drop(&self, v: &glib::Value, pos: (f64, f64)) {
+        if let Ok(list) = v.get::<gtk::gdk::FileList>() {
+            for f in list.files() {
+                self.open_dropped_at(&f, pos);
+            }
+        } else if !self.drop_value(v, pos) {
+            let Some(drag) = v.get::<String>().ok().and_then(|t| parse_image_drag(&t)) else { return };
+            if let Some(query) = drag.query {
+                self.drop_backend_image(drag.name.clone(), query, pos);
+            }
+            for path in drag.paths {
+                self.drop_local_image(path, pos);
+            }
+        }
+    }
+
     fn open_doc(&self, file: String, wf: workflow::Workflow, temp: bool) {
         if let Some(doc) = self.docs.borrow().iter().find(|d| d.borrow().file == file).cloned() {
             let page = doc.borrow().page.clone();
@@ -2395,24 +2547,14 @@ impl Workspace {
         drop.connect_drop(move |_, v, x, y| {
             let (zoom, off) = c2.view();
             let pos = ((x - off.0) / zoom, (y - off.1) / zoom);
-            if let Ok(list) = v.get::<gtk::gdk::FileList>() {
-                for f in list.files() {
-                    me2.open_dropped_at(&f, pos);
-                }
-                return true;
+            let ok = v.get::<gtk::gdk::FileList>().is_ok_and(|l| !l.files().is_empty())
+                || v.get::<gtk::gdk::Texture>().is_ok()
+                || v.get::<String>().is_ok_and(|s| s.trim_start().starts_with("http") || parse_image_drag(&s).is_some());
+            if ok {
+                let (me, v) = (me2.clone(), v.clone());
+                tabmenu::defer(move || me.handle_canvas_drop(&v, pos));
             }
-            if me2.drop_value(v, pos) {
-                return true;
-            }
-            let Ok(text) = v.get::<String>() else { return false };
-            let Some(drag) = parse_image_drag(&text) else { return false };
-            if let Some(query) = drag.query {
-                me2.drop_backend_image(drag.name.clone(), query, pos);
-            }
-            for path in drag.paths {
-                me2.drop_local_image(path, pos);
-            }
-            true
+            ok
         });
         canvas.area.add_controller(drop);
         // The floating selection toolbox sits over the canvas, so the page is an overlay.
@@ -2493,12 +2635,20 @@ impl Workspace {
                 if let Some(d) = weak.upgrade() {
                     let inputs = |d: &DocRef| {
                         let d = d.borrow();
-                        d.path.last().and_then(|p| d.wf.subgraphs.get(p)).map(|s| s.inputs.len()).unwrap_or(0)
+                        d.path.last().and_then(|p| d.wf.subgraphs.get(p)).map(|s| (s.inputs.len(), s.outputs.len())).unwrap_or_default()
                     };
                     let before = inputs(&d);
                     me.set_dirty(&d, true); // sync may grow a subgraph's inputs
                     if inputs(&d) != before {
-                        me.render_doc(&d); // show the new socket and move the add-slot down
+                        // Show the new socket and move the add-slot down — after the gesture that
+                        // fired this has finished: rebuilding the scene inside its drag-end left the
+                        // canvas' drag gesture dead (no more pans or node moves).
+                        let (me, weak) = (me.clone(), Rc::downgrade(&d));
+                        glib::idle_add_local_once(move || {
+                            if let Some(d) = weak.upgrade() {
+                                me.refresh_doc(&d);
+                            }
+                        });
                     }
                 }
             });
@@ -2526,6 +2676,7 @@ impl Workspace {
         {
             let mut d = doc.borrow_mut();
             workflow::apply_hooks(graph_mut(&mut d), delta);
+            graph_view::fit_instance_outputs(&mut d.wf);
             crate::implant::applied(key, workflow::graph_json(graph_ref(&d)));
         }
         self.render_doc(&doc);
@@ -3937,9 +4088,10 @@ impl Workspace {
             me.set_snap(always, grid);
             // Litegraph's enum: -1 hidden, 0 straight, 1 linear, 2 spline (the default).
             me.set_link_mode(v.get("Comfy.LinkRenderMode").and_then(Value::as_i64).map_or(2, |m| m as i32));
-            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::LORA_ROWS] {
+            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::BATCH_STEP, settings::LORA_ROWS] {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
+            me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));
             canvas::set_minimap(v.get("Comfy.Minimap.Visible").and_then(Value::as_bool).unwrap_or(true));
             *me.preview_method.borrow_mut() = v
                 .get("Comfy.Execution.PreviewMethod")
@@ -3962,6 +4114,18 @@ impl Workspace {
     }
 
     /// `GET /object_info` → node registry (again after a reconnect: the backend may have new nodes).
+    /// Show the native D2 Progress Preview only when d2-nodes-comfyui is installed.
+    fn detect_d2(&self) {
+        let Some(c) = self.client.borrow().clone() else { return };
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            if let Ok(Ok(v)) = gio::spawn_blocking(move || c.get("/extensions")).await {
+                let on = v.as_array().is_some_and(|a| a.iter().any(|p| p.as_str().is_some_and(|p| p.ends_with("/D2_ProgressPreview.js"))));
+                me.d2.set_installed(on);
+            }
+        });
+    }
+
     fn load_registry(&self) {
         let Some(c) = self.client.borrow().clone() else { return };
         let me = self.clone();
@@ -4048,6 +4212,7 @@ impl Workspace {
                     self.refresh_workflows();
                 }
                 self.refresh_queue();
+                self.detect_d2();
             }
             // Log the drop once; the ws thread keeps retrying every 2 s silently.
             Disconnected(why) => {
@@ -4110,7 +4275,9 @@ impl Workspace {
                 // Same rule as the web UI: the frame goes on the backend's display node
                 // (the outer host for subgraphs/custom samplers), not the inner worker.
                 self.show_live_preview(display_node.as_deref(), &bytes);
-                self.show_image(bytes, "live preview")
+                if let Some(t) = self.show_image(bytes, "live preview").filter(|_| self.d2.active()) {
+                    self.d2.frame(&t);
+                }
             }
             Executed { node, images, text } => {
                 self.show_text(node.as_deref(), &text);
@@ -4124,7 +4291,9 @@ impl Workspace {
                     let caption = format!("{}{}", img.subfolder, img.filename);
                     glib::spawn_future_local(async move {
                         match gio::spawn_blocking(move || client.view_query(&img.query())).await {
-                            Ok(Ok(bytes)) => me.show_image(bytes, &caption),
+                            Ok(Ok(bytes)) => {
+                                me.show_image(bytes, &caption);
+                            }
                             Ok(Err(e)) => me.append_log(&format!("[preview] {e}")),
                             Err(_) => me.append_log("[preview] worker panicked"),
                         }
@@ -4134,6 +4303,10 @@ impl Workspace {
             // DaSiWa monitor pushes ~1 msg/s: header readout, never the log.
             Other { kind, data } if kind == "dasiwa.system_monitor" => {
                 self.update_monitor(&data);
+            }
+            Other { kind, data } if kind == "execution_success" => {
+                self.refresh_queue();
+                self.d2_success(data["prompt_id"].as_str().unwrap_or_default());
             }
             Other { kind, .. } if kind.starts_with("execution_") || kind == "progress_state" => {
                 self.refresh_queue();

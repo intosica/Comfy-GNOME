@@ -549,12 +549,30 @@
   let layerUsed = -1e9;
   // Text boxes that come from a node's DOM widget are drawn by the page, but must look like the
   // canvas' own multiline rows (widgets.rs: Sans 12px, 14px pitch, 8px inset, #222 on #ddd).
-  document.head.appendChild(Object.assign(document.createElement("style"), { textContent: ":root{--comfy-input-bg:#222;--input-text:#ddd;--comfy-menu-bg:#353535;--fg-color:#fff;--bg-color:#202020;--border-color:#4e4e4e;--descrip-text:#999;--font-mono:ui-monospace,monospace;--comfy-textarea-font-size:10px;color-scheme:dark} html,body{background:transparent!important;margin:0;overflow:hidden!important} body>*:not(#cg-layer):not(#cg-panel):not(#cg-seq):not([data-cg-ok]){visibility:hidden!important} #cg-layer textarea,#cg-layer .comfy-multiline-input{background-color:#222;color:#ddd;border:none;border-radius:0;box-sizing:border-box;font-family:sans-serif;font-size:12px;line-height:14px;padding:5px 8px 24px 8px;margin:0;resize:none;outline:none;caret-color:#ddd} #cg-layer textarea:focus{outline:none}" }));
+  document.head.appendChild(Object.assign(document.createElement("style"), { textContent: ":root{--comfy-input-bg:#222;--input-text:#ddd;--comfy-menu-bg:#353535;--fg-color:#fff;--bg-color:#202020;--border-color:#4e4e4e;--descrip-text:#999;--font-mono:ui-monospace,monospace;--comfy-textarea-font-size:10px;color-scheme:dark} html,body{background:transparent!important;margin:0;overflow:hidden!important} .d2-float-container{display:none!important} body>*:not(#cg-layer):not(#cg-panel):not(#cg-seq):not([data-cg-ok]){visibility:hidden!important} #cg-layer textarea,#cg-layer .comfy-multiline-input{background-color:#222;color:#ddd;border:none;border-radius:0;box-sizing:border-box;font-family:sans-serif;font-size:12px;line-height:14px;padding:5px 8px 24px 8px;margin:0;resize:none;outline:none;caret-color:#ddd} #cg-layer textarea:focus{outline:none}" }));
   // LoRA Manager's hover preview is a <video> for .mp4 previews. WebKit here often cannot decode
   // it (no H.264 in the sandbox) and draws its "?" placeholder in a bordered box that then
   // floats at the last pointer spot, because the page never sees the pointer leave. Media
   // errors don't bubble, so listen in the capture phase and drop the tooltip.
-  document.addEventListener("error", (e) => { const t = e.target?.closest?.(".lm-tooltip"); if (t) { t.style.display = "none"; delete t.dataset.cgOk; } }, true);
+  // Any other failed <img>/<video> (an extension's preview or a stray popup) would show the same
+  // placeholder: drop a stray body-level popup, or just blank the broken element in a node.
+  const dropBroken = (m) => {
+    const top = m.closest?.(".lm-tooltip") || (m.closest?.("#cg-layer") ? null : [...document.body.children].find((c) => c.contains(m)));
+    if (top) { top.style.display = "none"; delete top.dataset.cgOk; } else m.style.visibility = "hidden";
+  };
+  document.addEventListener("error", (e) => { if (/^(IMG|VIDEO)$/.test(e.target?.tagName)) dropBroken(e.target); }, true);
+  // A video WebKit cannot decode may raise no error at all: if a LoRA Manager tooltip is still
+  // empty a moment after it was shown, hide it.
+  new MutationObserver((ms) => {
+    for (const m of ms) {
+      const t = m.target;
+      if (!t.classList?.contains("lm-tooltip") || t.style.display !== "block") continue;
+      setTimeout(() => {
+        const v = t.querySelector("img,video");
+        if (t.style.display === "block" && v && (v.tagName === "IMG" ? !v.naturalWidth : !v.videoWidth)) dropBroken(v);
+      }, 1500);
+    }
+  }).observe(document.documentElement, { attributes: true, attributeFilter: ["style"], subtree: true });
   for (const t of ["pointerdown", "pointerover", "focusin", "keydown"]) document.addEventListener(t, (e) => { if (e.target?.closest?.("#cg-layer,[data-cg-ok]")) layerUsed = performance.now(); }, true);
   const watchBody = () => new MutationObserver((ms) => {
     for (const m of ms) for (const n of m.addedNodes) if (n.parentNode === document.body && n instanceof HTMLElement && performance.now() - layerUsed < 3000) n.dataset.cgOk = "";
@@ -733,13 +751,17 @@
       if (p.mode !== q.mode) guard(`${n.type}.mode`, () => { n.mode = q.mode; });
       if (j(p.properties) !== j(q.properties)) Object.assign(n.properties, q.properties ?? {});
       if (j(p.title) !== j(q.title) && q.title != null) n.title = q.title;
-      b.io = ioJson(q);
+      // As the mirror now has it: wires to a subgraph boundary exist only in the canvas model, so `q`
+      // would never match and every report would re-send this node (an endless re-render loop).
+      b.io = ioJson(n.serialize());
     }
     for (const a of added) {
       const o = g.getNodeById(nid(a.origin_id)), t = g.getNodeById(nid(a.target_id));
       guard("connect", () => o?.connect(a.origin_slot, t, a.target_slot, a.id));
     }
-    baseLinks = new Map(post.links.map((l) => [l.id, lk(l)]));
+    // Wires to a subgraph boundary (-10/-20) have no node in the mirror, so they never exist there:
+    // leaving them in the baseline would report them as removed by a hook on the next sync.
+    baseLinks = new Map(post.links.filter((l) => g.getLink(l.id) || (g.getNodeById(nid(l.origin_id)) && g.getNodeById(nid(l.target_id)))).map((l) => [l.id, lk(l)]));
     await new Promise((r) => origTimeout(r, 0));
   };
 

@@ -66,10 +66,11 @@ impl Workspace {
         let me = self.clone();
         drop.connect_drop(move |_, v, _, _| {
             let Ok(list) = v.get::<gtk::gdk::FileList>() else { return false };
-            for f in list.files() {
-                me.open_dropped(&f);
-            }
-            true
+            let (me, files) = (me.clone(), list.files());
+            let ok = !files.is_empty();
+            // Return at once: the drag source only lets go of its floating icon when we answer.
+            defer(move || files.iter().for_each(|f| me.open_dropped(f)));
+            ok
         });
         self.tabs.add_controller(drop);
     }
@@ -115,14 +116,25 @@ impl Workspace {
         if matches!(path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref(), Some("mp4" | "webm" | "mkv" | "mov" | "webp" | "gif")) {
             return self.open_media_workflow(&path, &name);
         }
-        let Ok(bytes) = std::fs::read(&path) else { return self.append_log(&format!("[drop] cannot read {}", path.display())) };
+        // Read off the main loop: a huge file or a stalled mount must not freeze the window.
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let p = path.clone();
+            match gio::spawn_blocking(move || std::fs::read(&p)).await {
+                Ok(Ok(bytes)) => me.open_dropped_bytes(&name, bytes, pos),
+                _ => me.append_log(&format!("[drop] cannot read {}", path.display())),
+            }
+        });
+    }
+
+    fn open_dropped_bytes(&self, name: &str, bytes: Vec<u8>, pos: (f64, f64)) {
         if crate::pngmeta::is_png(&bytes) {
             // Same rule as a queue/MTB picture: metadata → that workflow, else a Load Image node.
-            return self.open_image_bytes(&name, bytes, pos);
+            return self.open_image_bytes(name, bytes, pos);
         }
         let text = String::from_utf8_lossy(&bytes).into_owned();
         match serde_json::from_str(&text).map_err(|e| e.to_string()).and_then(|v| workflow::Workflow::from_json(v).map_err(|e| e.to_string())) {
-            Ok(wf) => self.open_temp(&name, wf),
+            Ok(wf) => self.open_temp(name, wf),
             Err(e) => self.append_log(&format!("[drop] {name}: {e}")),
         }
     }
@@ -612,4 +624,15 @@ impl Workspace {
         });
         dlg.present(Some(&self.root));
     }
+}
+
+/// Run a drop's work after its handler returned (and a panic in it must not unwind through GTK
+/// in the middle of a drag): the drag source frees its floating icon only once the target
+/// has answered, and a handler that blocks or aborts can leave that icon stuck on screen.
+pub(crate) fn defer(f: impl FnOnce() + 'static) {
+    glib::idle_add_local_once(move || {
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).is_err() {
+            eprintln!("[drop] handler panicked; ignored");
+        }
+    });
 }

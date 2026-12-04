@@ -76,7 +76,15 @@ pub struct Node {
     pub reroute: bool,
     /// rgthree "Label" node: only its title, as free text.
     pub label: Option<Label>,
+    /// Subgraph boundary (litegraph SubgraphInputNode / SubgraphOutputNode): `Some(false)` the
+    /// Inputs side (sockets on its right), `Some(true)` the Outputs side (sockets on its left).
+    /// Drawn as a bracket with labelled sockets, no title bar, never resized or collapsed.
+    pub io: Option<bool>,
 }
+
+/// litegraph `SubgraphIONodeBase.roundedRadius` (bracket corner) and `minWidth`.
+const IO_R: f64 = 14.0;
+const IO_MIN_W: f64 = 100.0;
 
 /// rgthree Label properties: `fontSize`, `fontColor`, `backgroundColor`, `textAlign`, `padding`.
 #[derive(Clone)]
@@ -117,10 +125,19 @@ impl Node {
         if self.flat() { 0.0 } else { self.size.1 }
     }
     fn contains(&self, (x, y): (f64, f64)) -> bool {
+        if self.io.is_some() {
+            return x >= self.pos.0 && x <= self.pos.0 + self.size.0 && y >= self.pos.1 && y <= self.pos.1 + self.size.1;
+        }
         x >= self.pos.0 && x <= self.pos.0 + self.size.0 && y >= self.pos.1 - TITLE_H && y <= self.pos.1 + self.body_h()
     }
     /// `pos` is the top-left of the body; the title bar sits above it (litegraph convention).
     fn slot_pos(&self, output: bool, i: usize) -> (f64, f64) {
+        if self.io.is_some() {
+            // Rows of NODE_SLOT_HEIGHT from the top curve; the dot half a row in from the anchor.
+            let y = self.pos.1 + IO_R + (i as f64 + 0.5) * SLOT_H;
+            let x = if output { self.pos.0 + self.size.0 - IO_R - SLOT_H / 2.0 } else { self.pos.0 + IO_R + SLOT_H / 2.0 };
+            return (x, y);
+        }
         if self.flat() {
             let x = if output { self.pos.0 + self.size.0 } else { self.pos.0 };
             return (x, self.pos.1 - TITLE_H / 2.0);
@@ -133,6 +150,14 @@ impl Node {
     /// Lay out sockets and widget rows; grows `size.1` to fit, never shrinks.
     /// Inputs shadowed by a widget put their socket on the widget's row.
     pub fn relayout(&mut self) {
+        if self.io.is_some() {
+            // litegraph `SubgraphIONodeBase.arrange`: widest label + a row, and one row per
+            // socket (the trailing empty one included) between the two curves.
+            let slots = if self.io == Some(true) { &self.inputs } else { &self.outputs };
+            let w = text::measure(12.0, slots.iter().map(|s| s.label.as_str())) + SLOT_H;
+            self.size = (w.max(IO_MIN_W) + 2.0 * IO_R, slots.len() as f64 * SLOT_H + 2.0 * IO_R);
+            return;
+        }
         let mut shadow = vec![false; self.inputs.len()];
         for i in self.widgets.iter().filter_map(|w| w.input) {
             if let Some(s) = shadow.get_mut(i) {
@@ -287,6 +312,15 @@ struct State {
 }
 
 impl State {
+    /// litegraph `computedDisabled`: the widget's input is wired, or it is the
+    /// `control_after_generate` companion of a wired widget.
+    fn widget_disabled(&self, ni: usize, wi: usize) -> bool {
+        let Some(n) = self.nodes.get(ni) else { return false };
+        let wired = |w: &Widget| w.input.is_some_and(|k| self.links.iter().any(|l| l.to == ni && l.to_slot == k));
+        let Some(w) = n.widgets.get(wi) else { return false };
+        wired(w) || (w.label == "control_after_generate" && wi > 0 && wired(&n.widgets[wi - 1]))
+    }
+
     /// Wheel over a multiline text widget scrolls its text instead of zooming the
     /// canvas; with Ctrl it resizes the text instead. Returns whether the wheel was consumed.
     fn scroll_text(&mut self, dy: f64, ctrl: bool) -> bool {
@@ -351,13 +385,42 @@ impl State {
 
     /// Topmost node whose resize triangle (16 screen px legs, inside the bottom corner) holds `p`.
     fn grip_node(&self, p: (f64, f64)) -> Option<usize> {
-        let (g, left) = (GRIP / self.view.zoom, resize_left());
+        let (g, left) = (grip(self.view.zoom), resize_left());
         self.order.iter().rev().copied().find(|&i| {
             let n = &self.nodes[i];
             let cx = if left { n.pos.0 } else { n.pos.0 + n.size.0 };
             let (u, v) = (if left { p.0 - cx } else { cx - p.0 }, n.pos.1 + n.body_h() - p.1);
-            !n.flat() && u >= -2.0 / self.view.zoom && v >= -2.0 / self.view.zoom && u + v <= g
+            !n.flat() && n.io.is_none() && u >= -2.0 / self.view.zoom && v >= -2.0 / self.view.zoom && u + v <= g
         })
+    }
+
+    /// System cursor name for canvas point `c`: diagonal arrows over a resize corner, a cross
+    /// over a socket (same hit tests as the press handler); `None` = default arrow.
+    fn cursor_at(&self, c: (f64, f64)) -> Option<&'static str> {
+        let resize = if resize_left() { "nesw-resize" } else { "nwse-resize" };
+        match self.drag {
+            Some(Drag::Resize { .. } | Drag::GroupResize { .. }) => return Some(resize),
+            Some(Drag::Link(_)) => return Some("crosshair"),
+            Some(_) => return None,
+            None => {}
+        }
+        let z = self.view.zoom;
+        if self.grip_node(c).is_some() && self.hit_slot(c, 5.0 / z).is_none() {
+            return Some(resize);
+        }
+        if self.hit_slot(c, 9.0 / z).is_some() {
+            return Some("crosshair");
+        }
+        if self.nodes.iter().any(|n| n.contains(c)) {
+            return None;
+        }
+        let hs = grip(z);
+        let corner = self.groups.iter().any(|g| {
+            let (rx, ry) = (if resize_left() { g.rect[0] } else { g.rect[0] + g.rect[2] }, g.rect[1] + g.rect[3]);
+            let u = if resize_left() { c.0 - rx } else { rx - c.0 };
+            u >= 0.0 && c.1 <= ry && u + (ry - c.1) < hs
+        });
+        corner.then_some(resize)
     }
 
     /// Topmost node under canvas point `p`.
@@ -484,6 +547,7 @@ impl Canvas {
         s.nodes = nodes;
         s.links = links;
         s.groups = groups;
+        
         s.drag = None;
         // Widgets are rebuilt per scene: keep scroll only for widgets that still exist.
         let State { nodes, text_scroll, .. } = &mut *s;
@@ -685,7 +749,7 @@ impl Canvas {
             let r = n.row(wi);
             let (a, b) = (s.view.to_screen((r[0], r[1])), s.view.to_screen((r[0] + r[2], r[1] + r[3])));
             let rect = [a.0 as i32, a.1 as i32, (b.0 - a.0) as i32, (b.1 - a.1) as i32];
-            let linked = w.input.is_some_and(|i| s.links.iter().any(|l| l.to == ni && l.to_slot == i));
+            let linked = s.widget_disabled(ni, wi);
             let c = s.view.to_canvas(s.pointer);
             (n.id.clone(), w, rect, linked, (c.0 - r[0], c.1 - r[1]), r[2])
         };
@@ -1014,7 +1078,11 @@ impl Canvas {
                     None => n.tip.clone(),
                 },
             });
+            let cur = s.cursor_at(c);
             drop(s);
+            if area.cursor().and_then(|k| k.name()).as_deref() != cur {
+                area.set_cursor_from_name(cur);
+            }
             let tip = tip.filter(|t| !t.is_empty());
             if area.tooltip_text().map(|t| t.to_string()) != tip {
                 area.set_tooltip_text(tip.as_deref());
@@ -1177,7 +1245,7 @@ impl Canvas {
                     area.queue_draw();
                     return;
                 }
-                let hs = GRIP / s.view.zoom;
+                let hs = grip(s.view.zoom);
                 let hit = s.order.iter().rposition(|&i| s.nodes[i].contains(c));
                 // Group corner grip (litegraph `isInResize`): only when no node covers it.
                 let gcorner = if hit.is_some() { None } else {
@@ -1200,7 +1268,8 @@ impl Canvas {
                     // corner (one click toggles). It sits above the body, so test it before
                     // the widget/body paths.
                     let n = &s.nodes[s.order[oi]];
-                    let collapse_hit = c.0 >= n.pos.0
+                    let collapse_hit = n.io.is_none()
+                        && c.0 >= n.pos.0
                         && c.0 <= n.pos.0 + TITLE_H
                         && c.1 >= n.pos.1 - TITLE_H
                         && c.1 <= n.pos.1;
@@ -1248,7 +1317,7 @@ impl Canvas {
                     s.order.push(idx); // raise to top
                     let id = s.nodes[idx].id.clone();
                     if !shift {
-                        if let Some((wi, zone)) = s.nodes[idx].widget_at(c) {
+                        if let Some((wi, zone)) = s.nodes[idx].widget_at(c).filter(|(wi, _)| !s.widget_disabled(idx, *wi)) {
                             if !s.sel.contains(&id) {
                                 s.sel.clear();
                                 s.sel.insert(id.clone());
@@ -1703,7 +1772,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         cr.rectangle(x, y, gw, 34.0);
         cr.fill().ok();
         // Resize grip (litegraph draws a small triangle in the bottom-right corner).
-        let (gl, sx) = (GRIP / v.zoom, if resize_left() { -1.0 } else { 1.0 });
+        let (gl, sx) = (grip(v.zoom), if resize_left() { -1.0 } else { 1.0 });
         let cx = if resize_left() { x } else { x + gw };
         let hot = s.view.to_canvas(s.pointer);
         let on = (hot.0 - cx) * -sx >= 0.0 && (y + gh - hot.1) >= 0.0 && (hot.0 - cx) * -sx + (y + gh - hot.1) < gl;
@@ -1818,6 +1887,10 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             }
             continue;
         }
+        if let Some(out) = n.io {
+            draw_io(cr, s, i, n, out, detail);
+            continue;
+        }
         let alpha = if n.mode == 2 { 0.4 } else { 1.0 };
         // Cheap drop shadow: one offset translucent fill (no blur).
         shaped(cr, n.shape, x + 2.0, y - TITLE_H + 4.0, nw, nh + TITLE_H, 9.0);
@@ -1897,7 +1970,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         }
         if n.flat() { continue; }
         // Resize grip, bottom-right (litegraph paints one in the corner too).
-        let (gl, sx) = (GRIP / v.zoom, if resize_left() { -1.0 } else { 1.0 });
+        let (gl, sx) = (grip(v.zoom), if resize_left() { -1.0 } else { 1.0 });
         let cx = if resize_left() { x } else { x + nw };
         let hot = s.grip_node(s.view.to_canvas(s.pointer)) == Some(i);
         // Same look as the group grip, clipped to the node's rounded body so it never pokes out.
@@ -1974,7 +2047,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         // Widget rows
         for (wi, w) in n.widgets.iter().enumerate() {
             let Some(r) = n.rows.get(wi) else { continue };
-            let linked = w.input.is_some_and(|k| connected.contains(&(i, k)));
+            let linked = s.widget_disabled(i, wi);
             if matches!(w.kind, WKind::Dom(_)) {
                 if crate::implant::covers(&n.id, &w.label) {
                     continue; // the page draws the real element here
@@ -2115,6 +2188,53 @@ const ERR_LINE: f64 = 20.0;
 const ERR_SHOWN: usize = 4;
 
 /// Error banner rect (screen px).
+/// Subgraph boundary: litegraph's bracket (`SubgraphInputNode.drawProtected`, mirrored for
+/// outputs) and its sockets, labels in NODE_TEXT_COLOR; the trailing unnamed socket is the
+/// grey "connect here for a new one" dot. Hover whitens and thickens the bracket.
+fn draw_io(cr: &gtk::cairo::Context, s: &State, i: usize, n: &Node, out: bool, detail: bool) {
+    let ((x, y), (w, h)) = (n.pos, n.size);
+    let p = s.view.to_canvas(s.pointer);
+    let hot = s.drag.is_none() && n.contains(p) || s.sel.contains(&n.id);
+    rgb(cr, if hot { 0xffffff } else { 0xefefef });
+    cr.set_line_width(if hot { 2.5 } else { 2.0 });
+    cr.new_path();
+    if out {
+        cr.arc(x + IO_R, y + IO_R, IO_R, PI, 1.5 * PI);
+        cr.move_to(x, y + IO_R);
+        cr.line_to(x, y + h - IO_R);
+        cr.new_sub_path();
+        cr.arc(x + IO_R, y + h - IO_R, IO_R, 0.5 * PI, PI);
+    } else {
+        cr.arc(x + w - IO_R, y + IO_R, IO_R, 1.5 * PI, 2.0 * PI);
+        cr.move_to(x + w, y + IO_R);
+        cr.line_to(x + w, y + h - IO_R);
+        cr.new_sub_path();
+        cr.arc(x + w - IO_R, y + h - IO_R, IO_R, 0.0, 0.5 * PI);
+    }
+    cr.stroke().ok();
+    cr.set_font_size(12.0);
+    let slots = if out { &n.inputs } else { &n.outputs };
+    for (si, slot) in slots.iter().enumerate() {
+        let (px, py) = n.slot_pos(!out, si);
+        let row = p.1 >= py - SLOT_H / 2.0 && p.1 < py + SLOT_H / 2.0 && n.contains(p);
+        let aim = match &s.drag {
+            Some(Drag::Link(d)) if d.out == out && d.node != i => (px - d.to.0).hypot(py - d.to.1) <= 12.0 / s.view.zoom,
+            None => row,
+            _ => false,
+        };
+        let empty = slot.label.is_empty() && slot.ty.is_empty();
+        rgb(cr, if empty { 0x8a8a8a } else { type_color(&slot.ty) });
+        cr.arc(px, py, if aim { 5.0 } else { 4.0 }, 0.0, 2.0 * PI);
+        cr.fill().ok();
+        if detail && !empty {
+            rgb(cr, if aim { 0xffffff } else { crate::theme::current().lg("NODE_TEXT_COLOR", 0xaaaaaa) });
+            let tw = text::width(cr, &slot.label);
+            cr.move_to(if out { px + SLOT_H / 2.0 } else { px - SLOT_H / 2.0 - tw }, py + 4.0);
+            text::show(cr, &slot.label);
+        }
+    }
+}
+
 fn banner(s: &State, w: f64) -> Option<[f64; 4]> {
     if s.errors.is_empty() {
         return None;
@@ -2126,6 +2246,20 @@ fn banner(s: &State, w: f64) -> Option<[f64; 4]> {
 
 thread_local! {
     static MINIMAP: std::cell::Cell<bool> = const { std::cell::Cell::new(true) };
+}
+
+thread_local! {
+    static GRIP_FIXED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// `ComfyGNOME.ResizeGrip`: `fixed` keeps the resize corner a constant screen size at any zoom.
+pub fn set_grip_fixed(on: bool) {
+    GRIP_FIXED.with(|c| c.set(on));
+}
+
+/// Resize-corner leg in canvas units: scales with the canvas (litegraph) unless fixed.
+fn grip(zoom: f64) -> f64 {
+    if GRIP_FIXED.with(std::cell::Cell::get) { GRIP / zoom } else { GRIP }
 }
 
 thread_local! {

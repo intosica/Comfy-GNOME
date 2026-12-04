@@ -116,10 +116,12 @@ pub fn start(base: &str, core: &[(String, String, String)]) {
     // WebKit's own Back/Forward/Reload menu means nothing here; page `contextmenu` handlers still run.
     view.connect_context_menu(|_, _, _| true);
     if let Some(s) = WebViewExt::settings(&view) {
-        // Only DOM widgets / panels are shown: no GPU surface, no media, no plugins.
+        // Only DOM widgets / panels are shown: no GPU surface, no plugins. Media stays on (and may
+        // autoplay) so extensions can make sound, e.g. pysssss PlaySound's `new Audio(..).play()`.
         s.set_hardware_acceleration_policy(webkit::HardwareAccelerationPolicy::Never);
         s.set_enable_webgl(false);
-        s.set_enable_media(false);
+        s.set_enable_media(true);
+        s.set_media_playback_requires_user_gesture(false);
         s.set_enable_webaudio(false);
         s.set_enable_page_cache(false);
     }

@@ -331,6 +331,11 @@ impl Client {
         self.post("/queue", serde_json::json!({ "delete": ids })).map(drop)
     }
 
+    /// Forget finished runs (`POST /history {delete}`); their files stay.
+    pub fn delete_history(&self, ids: &[String]) -> Result<(), String> {
+        self.post("/history", serde_json::json!({ "delete": ids })).map(drop)
+    }
+
     /// Drop every *pending* entry (the running one keeps going) — the web UI's "Clear queue".
     pub fn clear_queue(&self) -> Result<(), String> {
         self.post("/queue", serde_json::json!({ "clear": true })).map(drop)

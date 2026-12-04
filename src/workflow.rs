@@ -167,6 +167,8 @@ pub struct Subgraph {
     /// Inputs this session added by dropped wires (never loaded from a file): they are
     /// removed again as soon as their last link is severed.
     pub auto: Vec<String>,
+    /// The same for outputs (`graph_view::grow_outputs`).
+    pub auto_out: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -196,6 +198,7 @@ impl Workflow {
                         input_node: rect(&s["inputNode"]["bounding"]),
                         output_node: rect(&s["outputNode"]["bounding"]),
                         auto: Vec::new(),
+                        auto_out: Vec::new(),
                     },
                 ))
             })
@@ -219,31 +222,35 @@ impl Workflow {
         for d in defs.into_iter().flatten() {
             let Some(sg) = d.get("id").and_then(Value::as_str).and_then(|id| self.subgraphs.get(id)) else { continue };
             write_graph(d, &sg.graph, true);
-            // Inputs are rebuilt: promotion adds/removes them and they carry an `id`.
-            let mut stored = d["inputs"].as_array().cloned().unwrap_or_default();
-            let mut inputs = Vec::with_capacity(sg.inputs.len());
-            for src in &sg.inputs {
-                let at = stored.iter().position(|iv| iv["name"].as_str() == Some(src.name.as_str()));
-                let mut iv = at.map(|p| stored.remove(p)).unwrap_or_else(|| serde_json::json!({}));
-                if iv.get("id").is_none() {
-                    iv["id"] = Value::from(fresh_uuid());
+            // Inputs/outputs are rebuilt: promotion and boundary wiring add/remove them, and
+            // each carries an `id`.
+            for (key, list) in [("inputs", &sg.inputs), ("outputs", &sg.outputs)] {
+                let mut stored = d[key].as_array().cloned().unwrap_or_default();
+                let mut out = Vec::with_capacity(list.len());
+                for src in list {
+                    let at = stored.iter().position(|iv| iv["name"].as_str() == Some(src.name.as_str()));
+                    let mut iv = at.map(|p| stored.remove(p)).unwrap_or_else(|| serde_json::json!({}));
+                    if iv.get("id").is_none() {
+                        iv["id"] = Value::from(fresh_uuid());
+                    }
+                    iv["name"] = Value::from(src.name.as_str());
+                    iv["type"] = Value::from(src.ty.as_str());
+                    iv["linkIds"] = Value::from(src.link_ids.clone());
+                    if iv.get("pos").is_none() {
+                        iv["pos"] = serde_json::json!([0, 0]);
+                    }
+                    out.push(iv);
                 }
-                iv["name"] = Value::from(src.name.as_str());
-                iv["type"] = Value::from(src.ty.as_str());
-                iv["linkIds"] = Value::from(src.link_ids.clone());
-                if iv.get("pos").is_none() {
-                    iv["pos"] = serde_json::json!([0, 0]);
+                if d.get(key).is_some() || !out.is_empty() {
+                    d[key] = Value::Array(out);
                 }
-                inputs.push(iv);
             }
-            if d.get("inputs").is_some() || !inputs.is_empty() {
-                d["inputs"] = Value::Array(inputs);
-            }
-            let arr = d.get_mut("outputs").and_then(Value::as_array_mut);
-            for (i, io) in arr.into_iter().flatten().enumerate() {
-                if let Some(src) = sg.outputs.get(i) {
-                    io["linkIds"] = Value::from(src.link_ids.clone());
+            for (key, id, rect) in [("inputNode", SUBGRAPH_INPUT_ID, sg.input_node), ("outputNode", SUBGRAPH_OUTPUT_ID, sg.output_node)] {
+                let Some(r) = rect else { continue };
+                if !d.get(key).is_some_and(Value::is_object) {
+                    d[key] = serde_json::json!({ "id": id.parse::<i64>().unwrap_or(0) });
                 }
+                d[key]["bounding"] = serde_json::json!(r);
             }
         }
         v

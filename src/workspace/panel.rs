@@ -548,6 +548,10 @@ impl Panel {
         query: &str,
     ) -> Option<gtk::Widget> {
         let ed = editor(w, commit(ws, doc, node, w))?;
+        // Like litegraph's `computedDisabled`: a wired input owns the value.
+        if w.input.and_then(|i| node.inputs.get(i)).is_some_and(|i| i.link.is_some()) {
+            ed.set_sensitive(false);
+        }
 
         // Source node, as the web's right-aligned caption (subgraph rows only; a plain
         // node's rows have none).

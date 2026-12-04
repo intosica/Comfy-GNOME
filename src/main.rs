@@ -123,10 +123,13 @@ fn build_window(app: &adw::Application) {
         let drop = adw::gtk::DropTarget::new(adw::glib::Type::INVALID, adw::gtk::gdk::DragAction::COPY);
         drop.set_types(&[adw::gtk::gdk::FileList::static_type(), adw::gtk::gdk::Texture::static_type(), String::static_type()]);
         drop.connect_drop(move |_, v, _, _| {
-            let Ok(list) = v.get::<adw::gtk::gdk::FileList>() else { return ws.drop_value(v, (0.0, 0.0)) };
-            for f in list.files() {
-                ws.drop_file(&f);
-            }
+            let Ok(list) = v.get::<adw::gtk::gdk::FileList>() else {
+                let (ws, v) = (ws.clone(), v.clone());
+                workspace::tabmenu::defer(move || { ws.drop_value(&v, (0.0, 0.0)); });
+                return true;
+            };
+            let (ws, files) = (ws.clone(), list.files());
+            workspace::tabmenu::defer(move || files.iter().for_each(|f| ws.drop_file(f)));
             true
         });
         window.add_controller(drop);

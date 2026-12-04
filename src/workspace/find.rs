@@ -111,6 +111,7 @@ impl Workspace {
     fn close_find(&self) {
         let f = &self.find;
         f.root.set_visible(false);
+        canvas::text::set_find("");
         if let Some(c) = f.canvas.borrow_mut().take() {
             c.set_hits(HashSet::new(), None);
         }
@@ -122,6 +123,7 @@ impl Workspace {
     fn run_find(&self) {
         let f = &self.find;
         let q = f.entry.text().to_lowercase();
+        canvas::text::set_find(&q);
         let hits = match self.active_doc().filter(|_| !q.is_empty()) {
             Some(doc) => {
                 self.sync_doc(&doc);

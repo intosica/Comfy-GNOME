@@ -180,6 +180,7 @@ impl Workflow {
                 input_node: Some(input_node),
                 output_node: Some(output_node),
                 auto: Vec::new(),
+                auto_out: Vec::new(),
             },
         );
         Ok(inst_id)

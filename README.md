@@ -6,7 +6,7 @@
 
 <p align="center">A native GTK4 / libadwaita frontend for <a href="https://github.com/comfyanonymous/ComfyUI">ComfyUI</a>, written in Rust.</p>
 
-<p align="center"><b>0.2.0-beta.9</b> — beta: fixes and features land fast, saved workflows stay compatible.
+<p align="center"><b>0.2.0-beta.10</b> — beta: fixes and features land fast, saved workflows stay compatible.
 See <a href="CHANGELOG.md">CHANGELOG.md</a>.</p>
 
 <p align="center"><img src="docs/screenshots/graph.png" alt="Comfy-GNOME editing a workflow"></p>
@@ -28,7 +28,8 @@ the backend's `userdata` folder.
 - **Node resize and snap to grid** — drag the bottom-right grip; positions and sizes snap to
   `Comfy.SnapToGrid.GridSize` while Shift is held or `pysssss.SnapToGrid` is on.
 - **Subgraphs** — drill in with a breadcrumb, rename the definition (every instance re-titles, like the web UI),
-  clear a subgraph's workflow, `Esc` to go back.
+  clear a subgraph's workflow, `Esc` to go back; inputs and outputs grow as you wire them, like ComfyUI's
+  own curved bracket.
 - **Prompt editing** — a real text editor for prompt boxes: Ctrl+↑/↓ weights the word or selection
   `(word:1.05)`, Ctrl+Enter applies, Enter inserts a newline, long prompts wrap instead of scrolling out of sight.
 - **Link Render Mode** — spline, straight, linear or hidden wires, live from Settings (`Comfy.LinkRenderMode`).

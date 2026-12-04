@@ -929,28 +929,28 @@ pub fn scene(
     let mut nodes: Vec<Node> = Vec::with_capacity(graph.nodes.len() + 2);
     let mut index: HashMap<String, usize> = HashMap::new();
 
-    // Subgraph boundary pseudo-nodes (litegraph draws them as two-column nodes).
-    let pseudo = |id: &str, io: &[crate::workflow::SubgraphIo], rect: [f64; 4], out: bool| Node {
-        id: id.to_owned(),
-        title: if out { "Outputs" } else { "Inputs" }.to_owned(),
-        pos: (rect[0], rect[1]),
-        size: (rect[2], rect[3]),
-        inputs: if out { socket(io) } else { Vec::new() },
-        outputs: if out { Vec::new() } else { socket(io) },
-        color: Some(0x2a6a3a),
-        ..Node::default()
-    };
+    // Subgraph boundaries (litegraph SubgraphInputNode / SubgraphOutputNode): a bracket with
+    // one socket per input/output plus the always-present empty one below the last, where a
+    // dropped wire becomes a new input/output (`grow_io`).
     if let Some(d) = def {
-        let mut add = |id: &str, io: &[crate::workflow::SubgraphIo], rect: Option<[f64; 4]>, out: bool| {
-            let Some(rect) = rect else { return };
+        let (ins, outs) = default_io_rects(graph);
+        for (id, io, rect, out) in [
+            (SUBGRAPH_INPUT_ID, &d.inputs, d.input_node.unwrap_or(ins), false),
+            (SUBGRAPH_OUTPUT_ID, &d.outputs, d.output_node.unwrap_or(outs), true),
+        ] {
+            let mut slots = socket(io);
+            slots.push(Slot::default());
             index.insert(id.to_owned(), nodes.len());
-            nodes.push(pseudo(id, io, rect, out));
-        };
-        add(SUBGRAPH_INPUT_ID, &d.inputs, d.input_node, false);
-        add(SUBGRAPH_OUTPUT_ID, &d.outputs, d.output_node, true);
-        // The always-present "plug a new input here" socket below the last one.
-        if let Some(&i) = index.get(SUBGRAPH_INPUT_ID) {
-            nodes[i].outputs.push(Slot { label: String::new(), ty: String::new(), ..Default::default() });
+            nodes.push(Node {
+                id: id.to_owned(),
+                title: if out { "Outputs" } else { "Inputs" }.to_owned(),
+                pos: (rect[0], rect[1]),
+                size: (rect[2], rect[3]),
+                inputs: if out { slots.clone() } else { Vec::new() },
+                outputs: if out { Vec::new() } else { slots },
+                io: Some(out),
+                ..Node::default()
+            });
         }
     }
 
@@ -1203,6 +1203,118 @@ pub fn sync(graph: &mut Graph, nodes: &[Node], links: &[Link], groups: &[Group])
         }
     }
     graph.links = wired;
+}
+
+/// Where litegraph would put boundaries a file doesn't place: left / right of the nodes.
+fn default_io_rects(graph: &Graph) -> ([f64; 4], [f64; 4]) {
+    let (mut x0, mut y0, mut x1) = (f64::MAX, f64::MAX, f64::MIN);
+    for n in &graph.nodes {
+        x0 = x0.min(n.pos.0);
+        y0 = y0.min(n.pos.1);
+        x1 = x1.max(n.pos.0 + n.size.0);
+    }
+    if graph.nodes.is_empty() {
+        (x0, y0, x1) = (0.0, 0.0, 400.0);
+    }
+    ([x0 - 200.0, y0, 128.0, 48.0], [x1 + 80.0, y0, 128.0, 48.0])
+}
+
+/// A wire dropped on the Outputs node's trailing empty socket becomes a subgraph output named
+/// after the node output feeding it (litegraph `EmptySubgraphOutput.connect`), mirrored as a
+/// new output on every instance.
+pub fn grow_outputs(wf: &mut Workflow, id: &str) {
+    let Some(sg) = wf.subgraphs.get(id) else { return };
+    let want = sg.graph.links.values().filter(|l| l.target_id == SUBGRAPH_OUTPUT_ID).map(|l| l.target_slot + 1).max().unwrap_or(0);
+    if want <= sg.outputs.len() {
+        return;
+    }
+    let mut fresh: Vec<(String, String)> = Vec::new();
+    for i in sg.outputs.len()..want {
+        let src = sg.graph.links.values().find(|l| l.target_id == SUBGRAPH_OUTPUT_ID && l.target_slot == i);
+        let (base, ty) = src
+            .and_then(|l| sg.graph.node(&l.origin_id).and_then(|n| n.outputs.get(l.origin_slot)).map(|o| (o.name.clone(), o.ty.clone())))
+            .unwrap_or((format!("output{i}"), String::new()));
+        let mut name = base.clone();
+        let mut k = 2;
+        while sg.outputs.iter().any(|io| io.name == name) || fresh.iter().any(|(n, _)| *n == name) {
+            name = format!("{base}_{k}");
+            k += 1;
+        }
+        fresh.push((name, ty));
+    }
+    if let Some(sg) = wf.subgraphs.get_mut(id) {
+        for (name, ty) in &fresh {
+            sg.outputs.push(SubgraphIo { name: name.clone(), ty: ty.clone(), link_ids: Vec::new() });
+            sg.auto_out.push(name.clone());
+        }
+    }
+    let mut graphs: Vec<&mut Graph> = vec![&mut wf.root];
+    graphs.extend(wf.subgraphs.values_mut().map(|s| &mut s.graph));
+    for g in graphs {
+        for n in g.nodes.iter_mut().filter(|n| n.ty == id) {
+            for (name, ty) in &fresh {
+                n.outputs.push(crate::workflow::Output { name: name.clone(), ty: ty.clone(), links: Vec::new() });
+            }
+        }
+    }
+}
+
+/// A subgraph node's outputs are its definition's (litegraph rebuilds them on every change).
+/// Re-derive them so nothing that rewrites a node's sockets (an extension hook reporting the
+/// mirror's stale copy, an old save) can leave an instance without an output it should have.
+pub fn fit_instance_outputs(wf: &mut Workflow) {
+    let defs: HashMap<String, Vec<(String, String)>> =
+        wf.subgraphs.iter().map(|(id, s)| (id.clone(), s.outputs.iter().map(|o| (o.name.clone(), o.ty.clone())).collect())).collect();
+    let mut graphs: Vec<&mut Graph> = vec![&mut wf.root];
+    graphs.extend(wf.subgraphs.values_mut().map(|s| &mut s.graph));
+    for g in graphs {
+        for n in &mut g.nodes {
+            let Some(outs) = defs.get(&n.ty) else { continue };
+            for (i, (name, ty)) in outs.iter().enumerate() {
+                match n.outputs.get_mut(i) {
+                    Some(o) => {
+                        o.name.clone_from(name);
+                        o.ty.clone_from(ty);
+                    }
+                    None => n.outputs.push(crate::workflow::Output { name: name.clone(), ty: ty.clone(), links: Vec::new() }),
+                }
+            }
+        }
+    }
+}
+
+/// Outputs `grow_outputs` added go again once their last wire is cut, unless an instance
+/// already feeds something from them (then they stay, like any saved output).
+pub fn prune_outputs(wf: &mut Workflow, id: &str) {
+    let Some(sg) = wf.subgraphs.get(id) else { return };
+    let used = |name: &str| {
+        std::iter::once(&wf.root)
+            .chain(wf.subgraphs.values().map(|s| &s.graph))
+            .any(|g| g.nodes.iter().any(|n| n.ty == id && n.outputs.iter().any(|o| o.name == name && !o.links.is_empty())))
+    };
+    let dead: Vec<usize> = (0..sg.outputs.len())
+        .filter(|&i| sg.auto_out.contains(&sg.outputs[i].name) && sg.outputs[i].link_ids.is_empty() && !used(&sg.outputs[i].name))
+        .collect();
+    for &at in dead.iter().rev() {
+        let Some(sg) = wf.subgraphs.get_mut(id) else { return };
+        let name = sg.outputs.remove(at).name;
+        sg.auto_out.retain(|a| *a != name);
+        for l in sg.graph.links.values_mut().filter(|l| l.target_id == SUBGRAPH_OUTPUT_ID && l.target_slot > at) {
+            l.target_slot -= 1;
+        }
+        // Instances lose the socket; wires from later outputs slide up with it.
+        let mut graphs: Vec<&mut Graph> = vec![&mut wf.root];
+        graphs.extend(wf.subgraphs.values_mut().map(|s| &mut s.graph));
+        for g in graphs {
+            let ids: Vec<String> = g.nodes.iter().filter(|n| n.ty == id && n.outputs.len() > at).map(|n| n.id.clone()).collect();
+            for n in g.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
+                n.outputs.remove(at);
+            }
+            for l in g.links.values_mut().filter(|l| ids.contains(&l.origin_id) && l.origin_slot > at) {
+                l.origin_slot -= 1;
+            }
+        }
+    }
 }
 
 /// A wire dropped on the Inputs node's trailing bare socket (`ty: ""` accepts anything)
@@ -1550,6 +1662,64 @@ mod tests {
         // A second pass is a no-op.
         grow_inputs(&mut w, "sg-uuid");
         assert_eq!(w.subgraphs["sg-uuid"].inputs.len(), 2);
+    }
+
+    #[test]
+    fn grow_and_prune_outputs_mirror_instances() {
+        let mut w = Workflow::from_json(json!({
+            "nodes": [{"id": 5, "type": "sg-uuid", "pos": [0, 0], "inputs": [], "outputs": []}],
+            "links": [],
+            "definitions": {"subgraphs": [{
+                "id": "sg-uuid", "name": "Inner",
+                "nodes": [{"id": 2, "type": "B", "pos": [0, 0], "inputs": [],
+                           "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": [9]}]}],
+                "links": [{"id": 9, "origin_id": "2", "origin_slot": 0, "target_id": "-20", "target_slot": 0, "type": "IMAGE"}],
+                "inputs": [], "outputs": []
+            }]}
+        }))
+        .unwrap();
+        grow_outputs(&mut w, "sg-uuid");
+        assert_eq!(w.subgraphs["sg-uuid"].outputs[0].name, "IMAGE");
+        assert_eq!(w.root.nodes[0].outputs[0].ty, "IMAGE");
+        let out = w.to_json();
+        assert_eq!(out["definitions"]["subgraphs"][0]["outputs"][0]["name"], "IMAGE");
+        // Wire cut: the output and the instance socket go again.
+        w.subgraphs.get_mut("sg-uuid").unwrap().graph.links.clear();
+        sync_io(w.subgraphs.get_mut("sg-uuid").unwrap());
+        prune_outputs(&mut w, "sg-uuid");
+        assert!(w.subgraphs["sg-uuid"].outputs.is_empty());
+        assert!(w.root.nodes[0].outputs.is_empty());
+    }
+
+    #[test]
+    fn wire_to_output_boundary_survives_sync() {
+        let mut w = Workflow::from_json(json!({
+            "nodes": [{"id": 5, "type": "sg-uuid", "pos": [0, 0], "inputs": [], "outputs": []}],
+            "links": [],
+            "definitions": {"subgraphs": [{
+                "id": "sg-uuid", "name": "Inner",
+                "nodes": [{"id": 2, "type": "B", "pos": [0, 0], "inputs": [],
+                           "outputs": [{"name": "IMAGE", "type": "IMAGE", "links": []}]}],
+                "links": [], "inputs": [], "outputs": []
+            }]}
+        }))
+        .unwrap();
+        let reg = Registry::default();
+        let (nodes, mut links, groups) = scene(&w, &w.subgraphs["sg-uuid"].graph, w.subgraphs.get("sg-uuid"), &reg);
+        let out = nodes.iter().position(|n| n.io == Some(true)).unwrap();
+        let b = nodes.iter().position(|n| n.id == "2").unwrap();
+        links.push(canvas::Link { from: b, from_slot: 0, to: out, to_slot: 0 });
+        sync(&mut w.subgraphs.get_mut("sg-uuid").unwrap().graph, &nodes, &links, &groups);
+        grow_outputs(&mut w, "sg-uuid");
+        sync_io(w.subgraphs.get_mut("sg-uuid").unwrap());
+        prune_outputs(&mut w, "sg-uuid");
+        assert_eq!(w.subgraphs["sg-uuid"].outputs.len(), 1);
+        let (_, links, _) = scene(&w, &w.subgraphs["sg-uuid"].graph, w.subgraphs.get("sg-uuid"), &reg);
+        assert_eq!(links.len(), 1);
+        // An instance that lost the socket gets it back from the definition.
+        w.root.nodes[0].outputs.clear();
+        fit_instance_outputs(&mut w);
+        assert_eq!(w.root.nodes[0].outputs[0].name, "IMAGE");
     }
 
     #[test]

@@ -361,10 +361,12 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             text_editor_row(d, &g);
             caption_row(d, &g);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 4] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 6] = [
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
                 (RESIZE_SIDE, "Resize corner side", "Node and group resize grips; the link slot stays on its side", &["Right", "Left"], &["right", "left"]),
+                (BATCH_STEP, "Batch count arrows", "The +/- beside Run: double/halve like ComfyUI (1, 2, 4, 8…), or step by one", &["Double / halve", "Step by 1"], &["double", "one"]),
+                (RESIZE_GRIP, "Resize corner size", "The triangle at a node's bottom corner: shrinks and grows with zoom like ComfyUI, or stays one size on screen", &["Follows zoom", "Static"], &["zoom", "fixed"]),
                 (LORA_ROWS, "LoRA Manager rows", "Lora Loader (LoraManager): the extension's own editor in the node, or our simpler canvas list", &["Extension's editor", "Canvas list"], &["page", "canvas"]),
             ];
             for (key, title, sub, opts, vals) in rows {
@@ -541,7 +543,7 @@ fn commit(d: &Rc<Dlg>, key: &str, v: Value) {
         d.ws.redraw_canvases();
     }
     apply_gnome(key, &v);
-    if key == RESIZE_SIDE {
+    if key == RESIZE_SIDE || key == RESIZE_GRIP {
         d.ws.redraw_canvases();
     }
     if key == LORA_ROWS {
@@ -558,6 +560,9 @@ fn commit(d: &Rc<Dlg>, key: &str, v: Value) {
     }
     if key == TEXT_EDITOR {
         crate::canvas::widgets::set_inline_text(v.as_str() == Some("inline"));
+    }
+    if key == "D2.ProgressPreview.Visible" {
+        d.ws.d2.set_enabled(v.as_bool().unwrap_or(true));
     }
     if key == "Comfy.Minimap.Visible" {
         crate::canvas::set_minimap(v.as_bool().unwrap_or(true));
@@ -690,6 +695,21 @@ pub const LINK_BTN: &str = "ComfyGNOME.LinkButton";
 pub const LINK_SHOW: &str = "ComfyGNOME.LinkButtonShow";
 /// `left`|`right`: side of the node/group resize corner (and the grip).
 pub const RESIZE_SIDE: &str = "ComfyGNOME.ResizeSide";
+/// `zoom`|`fixed`: resize corner follows canvas zoom, or keeps a fixed screen size.
+pub const RESIZE_GRIP: &str = "ComfyGNOME.ResizeGrip";
+/// `double`|`one`: batch-count arrows double/halve (ComfyUI's `BatchCountEdit`) or step by 1.
+pub const BATCH_STEP: &str = "ComfyGNOME.BatchStep";
+thread_local!(static BATCH_DOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+/// Next batch count after an arrow press (`up`), per `BATCH_STEP`; the caller clamps.
+pub fn batch_step(cur: f64, up: bool) -> f64 {
+    let double = BATCH_DOUBLE.with(std::cell::Cell::get);
+    match (double, up) {
+        (true, true) => cur * 2.0,
+        (true, false) => (cur / 2.0).floor(),
+        (false, true) => cur + 1.0,
+        (false, false) => cur - 1.0,
+    }
+}
 pub const LORA_ROWS: &str = "ComfyGNOME.LoraRows";
 
 thread_local! {
@@ -718,6 +738,8 @@ pub fn apply_gnome(key: &str, v: &Value) {
         LINK_BTN => LINK_CFG.with(|c| c.borrow_mut().0 = if s.is_empty() { "menu".into() } else { s.into() }),
         LINK_SHOW => LINK_CFG.with(|c| c.borrow_mut().1 = if s.is_empty() { "always".into() } else { s.into() }),
         RESIZE_SIDE => crate::canvas::set_resize_left(s == "left"),
+        BATCH_STEP => BATCH_DOUBLE.with(|c| c.set(s != "one")),
+        RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),
         _ => return,
     }

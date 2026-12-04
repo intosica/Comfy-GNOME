@@ -6,6 +6,26 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.10] — 2026-12-04
+
+### Added
+- Right-click a node with an image → **Copy Image** (fetched only on click). Queue items: **Delete File(s) from Disk…**
+  (permanent, confirmed, also removes the history entry).
+- Ctrl+F highlights each matched word in node text.
+- Settings → Comfy-GNOME: **Batch count arrows** (double/halve like ComfyUI, default, or step by 1) and
+  **Resize corner size** (follows zoom like ComfyUI, or static).
+- System cursors: crosshair over sockets, diagonal arrows over node/group resize corners.
+
+### Fixed
+- Widgets with a connected input (and their `control_after_generate`) can no longer be edited by drag or in the panel.
+- Bypassing a node no longer erases the sampler's live preview.
+- D2 Nodes' "D2 Progress Preview" is now a native draggable box (live sampler frames, then the first output; click
+  opens the lightbox; `D2.ProgressPreview.Visible` hides it). Its DOM copy, which showed as a broken-image square, and
+  broken-media placeholders from extension tooltips are hidden.
+- Subgraph inputs/outputs are dynamic like ComfyUI's: a curved bracket (draggable, highlights on hover) with a
+  trailing empty dot; wiring to it names a new slot and adds another dot. Instances follow the definition.
+- Dropped files are handled after the drop handler returns (safeguard against a stuck drag icon).
+
 ## [0.2.0-beta.9] — 2026-11-22
 
 ### Fixed
@@ -245,6 +265,7 @@ backend's media, queue, templates and settings.
   day groups and thumbnails, image lightbox, live TAESD / Latent2RGB previews and a progress strip.
 - Templates, backend-driven Settings, faithful saving (an untouched workflow round-trips byte-identically).
 
+[0.2.0-beta.10]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.10
 [0.2.0-beta.3]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.3
 [0.2.0-beta.2]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.2
 [0.2.0-beta.1]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.1

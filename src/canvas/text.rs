@@ -62,12 +62,33 @@ pub fn width(cr: &Context, s: &str) -> f64 {
     }
 }
 
+thread_local!(static FIND: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
+
+/// Ctrl+F query (lower case, empty = off): every drawn occurrence gets a marker behind it.
+pub fn set_find(q: &str) {
+    FIND.with_borrow_mut(|f| *f = q.to_lowercase());
+}
+
 /// Draw `s` with its baseline-left at the current point.
 pub fn show(cr: &Context, s: &str) {
     if s.is_empty() {
         return;
     }
     let Some((x, y)) = cr.current_point().ok() else { return };
+    FIND.with_borrow(|q| {
+        // ponytail: byte offsets only line up when lower-casing keeps the length (ASCII-ish text).
+        let low = s.to_lowercase();
+        if q.is_empty() || low.len() != s.len() || !low.contains(q.as_str()) {
+            return;
+        }
+        let (src, sz) = (cr.source(), size(cr));
+        cr.set_source_rgba(1.0, 0.84, 0.0, 0.55);
+        for (b, _) in low.match_indices(q.as_str()) {
+            cr.rectangle(x + width(cr, &s[..b]), y - sz * 0.9, width(cr, &s[b..b + q.len()]), sz * 1.2);
+            cr.fill().ok();
+        }
+        cr.set_source(&src).ok();
+    });
     unsafe {
         let l = layout(cr, s);
         let base = pango_layout_get_baseline(l) as f64 / 1024.0;
@@ -76,4 +97,12 @@ pub fn show(cr: &Context, s: &str) {
         cr.move_to(x, y);
         g_object_unref(l);
     }
+}
+
+/// Widest of `lines` at font size `px`, without a drawing context (layout code).
+pub fn measure<'a>(px: f64, lines: impl IntoIterator<Item = &'a str>) -> f64 {
+    let Ok(surf) = gtk::cairo::ImageSurface::create(gtk::cairo::Format::ARgb32, 1, 1) else { return 0.0 };
+    let Ok(cr) = Context::new(&surf) else { return 0.0 };
+    cr.set_font_size(px);
+    lines.into_iter().map(|l| width(&cr, l)).fold(0.0, f64::max)
 }
