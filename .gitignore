@@ -9,3 +9,6 @@
 __pycache__/
 *.pyc
 /for video/
+
+# Per-session agent handoffs (local only)
+/AGENT-HANDOFF-*.md

@@ -557,7 +557,7 @@ impl Workspace {
         let find = Rc::new(find::Find::new());
         canvas_overlay.add_overlay(&find.root);
         let d2 = Rc::new(d2preview::D2::new());
-        canvas_overlay.add_overlay(&d2.root);
+        d2.attach(&canvas_overlay);
         canvas_pane.append(&canvas_overlay);
 
         let log = gtk::TextView::builder()

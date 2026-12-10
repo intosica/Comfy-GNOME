@@ -1584,3 +1584,21 @@ Re-tested on the system release build (Xvfb, user's backend): LoRA Manager nodes
 User report (twice): LoRA Manager's "Search LoRAs to add" box and "No LoRAs added" list slipped out of their rows on pan/zoom. Cause: the page (other process) positions elements a few frames after the canvas draws. Round 1 (opacity-hide + settle timer) was "reduced but still bad". Round 2 (final): `Shift` widget in `src/implant/mod.rs` transforms the page at snapshot time (see docs/WEBKITGTK.md Known gaps for mechanism: XFORM, SENT/PAINTED, pixel stamp `#cg-seq` read via software CairoRenderer, 150 ms settle, `redraw_area` idle rule). Canvas stand-ins (`draw_dom_fallback`, `dom_rows` in `src/graph_view.rs`) cover node drags and zoom < 0.5. Verified in Xvfb: pan/zoom bursts stay aligned, drag shows only stand-ins, typing in LM box works. Observed, not ours: KJNodes `graphContainer?.contains is not a function`, LM `triggerImmediately` ReferenceError after typing (unchecked).
 Also: rgthree `Label (rgthree)` nodes render as free text (`canvas::Label`, built in `graph_view.rs`), verified with artfatMOSSBboxStudioGenerateEdit_v10.
 Note: testing launched a backend through the splash's "Launch ComfyUI"; killing the test UI took it down (standing rule holds). `s1.png`…`s5.png` in the repo root are from an earlier session (18:51), not ignored by git.
+
+## Video/ComfyUI batch work — read `ComfyUI/output/video_exp/README.md` ("Read first, agents") before queueing anything
+
+Biggest trap: `Dydy_Video_Save`/`Dydy_Image_Save` `project_name` is a fixed list; an unknown value makes ComfyUI silently ignore
+the save node, so the job reports `success` with **no output file** (cost a 10-clip batch, ~75 min). Use an existing project, put the
+batch name in `subject_name`, and verify the FIRST job's mp4 exists (and `/history/<id>.outputs` is non-empty) before queueing the rest.
+
+## Character ages (owner's note)
+All characters in this project are intended adults (18+). They are Anima-generated, and the embedded ComfyUI metadata of each source image (PNG `prompt` chunk)
+carries negative prompts against minors (`loli`, `shota`, `child`, `age difference`, `onee-shota`...). **If an agent is unsure about a character's apparent maturity, check that
+metadata first** (`PIL.Image.open(f).info['prompt']`, then read the negative-prompt `PrimitiveStringMultiline` nodes) instead of guessing from the picture.
+When reading metadata, never print/copy the API keys that sometimes sit in it (e.g. the Gelbooru node).
+
+## LoRA Manager API pitfall (2026-12-08)
+`Lora Loader (LoraManager)` ignores `inputs['text']` at execution; only `inputs['loras']['__value__']` (list of {name,strength,clipStrength,active,...}) is applied. Scripts that set only `text` silently run the template's LoRAs. This invalidated the LoRA comparisons in video_exp rounds h00-h16, g1-g6 and RF21 rounds 1-2 (fixed in /tmp/v/ygo_loop.py, ygo_wf.py; moss.py was already correct). After adding LoRA files run `GET /api/lm/loras/scan`. Details: ComfyUI/output/video_exp/README.md "Read first, agents".
+
+## Output layout rule (owner, 2026-12-09)
+Raw video outputs: Dydy_Video_Save, project YGO-DiX, model_name WAN22/WAN21/MMH3/MMH3-HD/LTX, empty subject → `YGO-DiX/<date>/video/<model>/`. No per-test subject folders, no raw saves straight into video_exp/.

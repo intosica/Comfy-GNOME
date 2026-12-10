@@ -21,6 +21,8 @@ pub struct D2 {
     installed: Cell<bool>,
     enabled: Cell<bool>,
     last_prompt: RefCell<String>,
+    /// Top-left in the canvas overlay, already clamped (see `clamp_pos`).
+    pos: std::rc::Rc<Cell<(i32, i32)>>,
 }
 
 /// The extension keeps its position in a cookie; ours lives next to the session file.
@@ -64,29 +66,43 @@ impl D2 {
                 Some((it.next()?, it.next()?))
             })
             .unwrap_or((50, 50));
-        root.set_margin_start(x.max(0));
-        root.set_margin_top(y.max(0));
+        let pos = std::rc::Rc::new(Cell::new((x, y)));
 
-        // Drag by the handle, like the extension (clamped to the canvas, saved on release).
+        // Drag by the handle like the extension (`left = clientX - startX + initialLeft`): the
+        // pointer is tracked in surface coordinates, which don't move with the box. GestureDrag's
+        // own offsets are in the handle's coordinates, so they shift as the box moves and the
+        // box drifted/pivoted instead of staying under the cursor.
         let drag = gtk::GestureDrag::new();
-        let start = std::rc::Rc::new(Cell::new((0, 0)));
-        let (r, s) = (root.clone(), start.clone());
-        drag.connect_drag_begin(move |_, _, _| s.set((r.margin_start(), r.margin_top())));
-        let (r, s) = (root.clone(), start.clone());
-        drag.connect_drag_update(move |_, dx, dy| {
-            let (x0, y0) = s.get();
-            let p = r.parent();
-            let (pw, ph) = p.map_or((i32::MAX, i32::MAX), |p| (p.width(), p.height()));
-            r.set_margin_start((x0 + dx as i32).clamp(0, (pw - r.width()).max(0)));
-            r.set_margin_top((y0 + dy as i32).clamp(0, (ph - r.height()).max(0)));
+        let start = std::rc::Rc::new(Cell::new((0.0, 0.0, 0, 0)));
+        let surface_xy = |g: &gtk::GestureDrag| g.current_event().and_then(|e| e.position());
+        let (r, p, s) = (root.clone(), pos.clone(), start.clone());
+        drag.connect_drag_begin(move |g, _, _| {
+            g.set_state(gtk::EventSequenceState::Claimed);
+            let (px, py) = surface_xy(g).unwrap_or_default();
+            // Start from where it is drawn (a saved spot from a bigger window is clamped on screen
+            // only), or the box would lag behind the pointer until the overshoot is used up.
+            let (x0, y0) = clamp_pos(&r, p.get());
+            p.set((x0, y0));
+            s.set((px, py, x0, y0));
         });
-        let r = root.clone();
+        let (r, p, s) = (root.clone(), pos.clone(), start.clone());
+        drag.connect_drag_update(move |g, _, _| {
+            let Some((px, py)) = surface_xy(g) else { return };
+            let (sx, sy, x0, y0) = s.get();
+            p.set(clamp_pos(&r, (x0 + (px - sx).round() as i32, y0 + (py - sy).round() as i32)));
+            r.queue_allocate();
+            if let Some(parent) = r.parent() {
+                parent.queue_allocate();
+            }
+        });
+        let p = pos.clone();
         drag.connect_drag_end(move |_, _, _| {
-            let p = pos_path();
-            if let Some(dir) = p.parent() {
+            let path = pos_path();
+            if let Some(dir) = path.parent() {
                 std::fs::create_dir_all(dir).ok();
             }
-            std::fs::write(p, format!("{} {}", r.margin_start(), r.margin_top())).ok();
+            let (x, y) = p.get();
+            std::fs::write(path, format!("{x} {y}")).ok();
         });
         handle.add_controller(drag);
 
@@ -98,7 +114,25 @@ impl D2 {
             installed: Cell::new(false),
             enabled: Cell::new(true),
             last_prompt: RefCell::new(String::new()),
+            pos,
         }
+    }
+
+    /// Place the box in `overlay` at its own position (margins can't go past the right edge:
+    /// the overlay squeezes the child instead). Re-clamped on every allocation, so a smaller
+    /// window pulls it back in like the extension's resize handler.
+    pub fn attach(&self, overlay: &gtk::Overlay) {
+        overlay.add_overlay(&self.root);
+        overlay.set_clip_overlay(&self.root, true); // parked off the right edge: hidden, not drawn over the dock
+        let (root, pos) = (self.root.clone(), self.pos.clone());
+        overlay.connect_get_child_position(move |_, w| {
+            if w != root.upcast_ref::<gtk::Widget>() {
+                return None;
+            }
+            let (_, nat) = root.preferred_size();
+            let (x, y) = clamp_pos(&root, pos.get());
+            Some(gtk::gdk::Rectangle::new(x, y, nat.width(), nat.height()))
+        });
     }
 
     fn refresh(&self) {
@@ -149,4 +183,20 @@ impl D2 {
     pub fn picture(&self) -> &gtk::Picture {
         &self.pic
     }
+}
+
+/// Allowed spots: fully inside the canvas, except it may slide off the right edge until only the
+/// grip tab (handle + its gap) is left showing, so it can be parked out of the way.
+fn clamp_pos(root: &gtk::Box, (x, y): (i32, i32)) -> (i32, i32) {
+    let Some(parent) = root.parent() else { return (x.max(0), y.max(0)) };
+    let (pw, ph) = (parent.width(), parent.height());
+    if pw <= 0 || ph <= 0 {
+        return (x.max(0), y.max(0)); // not laid out yet; keep the saved spot
+    }
+    let (_, nat) = root.preferred_size();
+    let tab = root
+        .first_child()
+        .and_then(|h| h.compute_bounds(root))
+        .map_or(24, |b| (b.x() + b.width()).ceil() as i32 + 6);
+    (x.clamp(0, (pw - tab).max(0)), y.clamp(0, (ph - nat.height()).max(0)))
 }
