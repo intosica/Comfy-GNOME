@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="docs/screenshots/icon.png" width="120" alt="Comfy-GNOME icon">
+  <img src="docs/screenshots/icon-gnome.png" width="120" alt="Comfy-GNOME icon">
 </p>
 
 <h1 align="center">Comfy-GNOME</h1>
