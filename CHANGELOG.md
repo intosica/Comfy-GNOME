@@ -9,7 +9,7 @@ version that promises stability.
 ## [0.2.0-beta.12] — 2026-12-10
 
 ### Changed
-- New GNOME-style app icon: the ComfyUI "C" on a flat Adwaita-blue rounded tile (replaces the puzzle piece).
+- New GNOME-style app icon: the ComfyUI "C" alone, top slightly narrowed for a GNOME perspective, with a darker hard shadow underneath (`tools/gnome_icon.py` regenerates it).
 - Progress preview (D2) drag rewritten: follows the pointer without a pivot jump, can be parked with only the grip tab visible at the right edge, stays clamped after a resize, position remembered.
 
 ## [0.2.0-beta.11] — 2026-12-09
