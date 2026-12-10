@@ -1046,7 +1046,7 @@ impl Workspace {
         doc.borrow().canvas.fit_view();
     }
 
-    fn free_vram(&self) {
+    pub(super) fn free_vram(&self) {
         let Some(client) = self.client.borrow().clone() else { return };
         let me = self.clone();
         glib::spawn_future_local(async move {

@@ -361,7 +361,8 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             text_editor_row(d, &g);
             caption_row(d, &g);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 6] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 7] = [
+                (SLOT_HOVER, "Socket hover", "Input/output dot under the pointer (widget inputs like find1/replace1 too): grow like ComfyUI, glow, outline ring, or nothing", &["Expand", "Glow", "Outline", "Off"], &["expand", "glow", "outline", "off"]),
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
                 (RESIZE_SIDE, "Resize corner side", "Node and group resize grips; the link slot stays on its side", &["Right", "Left"], &["right", "left"]),
@@ -543,7 +544,7 @@ fn commit(d: &Rc<Dlg>, key: &str, v: Value) {
         d.ws.redraw_canvases();
     }
     apply_gnome(key, &v);
-    if key == RESIZE_SIDE || key == RESIZE_GRIP {
+    if key == RESIZE_SIDE || key == RESIZE_GRIP || key == SLOT_HOVER {
         d.ws.redraw_canvases();
     }
     if key == LORA_ROWS {
@@ -695,6 +696,8 @@ pub const LINK_BTN: &str = "ComfyGNOME.LinkButton";
 pub const LINK_SHOW: &str = "ComfyGNOME.LinkButtonShow";
 /// `left`|`right`: side of the node/group resize corner (and the grip).
 pub const RESIZE_SIDE: &str = "ComfyGNOME.ResizeSide";
+/// `expand`|`glow`|`outline`|`off`: look of the socket dot under the pointer.
+pub const SLOT_HOVER: &str = "ComfyGNOME.SlotHover";
 /// `zoom`|`fixed`: resize corner follows canvas zoom, or keeps a fixed screen size.
 pub const RESIZE_GRIP: &str = "ComfyGNOME.ResizeGrip";
 /// `double`|`one`: batch-count arrows double/halve (ComfyUI's `BatchCountEdit`) or step by 1.
@@ -739,6 +742,7 @@ pub fn apply_gnome(key: &str, v: &Value) {
         LINK_SHOW => LINK_CFG.with(|c| c.borrow_mut().1 = if s.is_empty() { "always".into() } else { s.into() }),
         RESIZE_SIDE => crate::canvas::set_resize_left(s == "left"),
         BATCH_STEP => BATCH_DOUBLE.with(|c| c.set(s != "one")),
+        SLOT_HOVER => crate::canvas::set_hover_fx(s),
         RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),
         _ => return,

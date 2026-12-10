@@ -299,18 +299,25 @@ fn kill_group(pidfile: &Path) {
     let script = "p=$1; kill -TERM -\"$p\" 2>/dev/null; i=0; \
              while kill -0 -\"$p\" 2>/dev/null && [ $i -lt 30 ]; do sleep 0.1; i=$((i+1)); done; \
              kill -KILL -\"$p\" 2>/dev/null";
-    let mut cmd = if in_flatpak() {
+    let _ = host_sh(script, pid)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status();
+}
+
+/// `sh -c script sh arg` on the host (through the portal inside Flatpak).
+/// Was `sh sh -c …` outside Flatpak: sh ran a file named "sh", so group kills never happened and
+/// the launch script got SIGKILL without running its cleanup trap.
+fn host_sh(script: &str, arg: &str) -> std::process::Command {
+    let mut c = if in_flatpak() {
         let mut c = std::process::Command::new("flatpak-spawn");
-        c.arg("--host");
+        c.args(["--host", "sh"]);
         c
     } else {
         std::process::Command::new("sh")
     };
-    let _ = cmd
-        .args(["sh", "-c", script, "sh", pid])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status();
+    c.args(["-c", script, "sh", arg]);
+    c
 }
 
 impl Backend {
@@ -334,14 +341,7 @@ impl Backend {
         if pid.is_empty() {
             return false;
         }
-        let mut cmd = if in_flatpak() {
-            let mut c = std::process::Command::new("flatpak-spawn");
-            c.arg("--host");
-            c
-        } else {
-            std::process::Command::new("sh")
-        };
-        cmd.args(["sh", "-c", "kill -0 -\"$1\"", "sh", pid.as_str()])
+        host_sh("kill -0 -\"$1\"", &pid)
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status()

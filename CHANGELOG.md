@@ -6,6 +6,25 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.11] — 2026-12-09
+
+### Added
+- CPU/RAM monitor menu: **Free memory (unload models)** button (same as ComfyUI-Manager's cleanup / comfy-mcp's
+  `free_memory`).
+- Log: each finished run reports its wall time and peak RAM, and warns when swap grew by 1 GB or more during it
+  (models paged out, so the next run loads slower).
+- Settings → Comfy-GNOME → Canvas: **Socket hover** (Expand like ComfyUI, Glow, Outline, Off).
+
+### Fixed
+- Big memory leak in long sessions with video workflows: the hidden extension page decoded each saved video
+  (handed to `<img>` by "Show Image On Menu"/Image Feed) into RAM and never freed it, ~1.2 GB per clip. After an hour
+  it held ~12 GB, which pushed ComfyUI's models into swap and made later runs slower than the first one. Video
+  URLs on images now load nothing in that page.
+- Closing the app outside Flatpak now stops the launch script gracefully (TERM, up to 3 s, then KILL). The group
+  kill ran `sh sh -c …` and did nothing, so the script got an immediate SIGKILL and its cleanup trap (e.g. GPU
+  clock/power reset) never ran. The same bug made the log claim "the process we launched exited at once".
+- Socket hover "Outline" no longer draws a stray line from the ring to elsewhere on the canvas.
+
 ## [0.2.0-beta.10] — 2026-12-04
 
 ### Added
@@ -265,6 +284,7 @@ backend's media, queue, templates and settings.
   day groups and thumbnails, image lightbox, live TAESD / Latent2RGB previews and a progress strip.
 - Templates, backend-driven Settings, faithful saving (an untouched workflow round-trips byte-identically).
 
+[0.2.0-beta.11]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.11
 [0.2.0-beta.10]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.10
 [0.2.0-beta.3]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.3
 [0.2.0-beta.2]: https://github.com/intosica/Comfy-GNOME/releases/tag/v0.2.0-beta.2

@@ -286,6 +286,8 @@ struct State {
     groups: Vec<Group>,
     drag: Option<Drag>,
     pointer: (f64, f64),
+    /// Socket in the pointer's crosshairs `(node, out, slot)`: drawn per `ComfyGNOME.SlotHover`.
+    hover: Option<(usize, bool, usize)>,
     /// Selected node ids (survives re-scenes: ids are stable).
     sel: HashSet<String>,
     /// Group picked by its title bar (frontend group selection → group toolbox).
@@ -1079,7 +1081,13 @@ impl Canvas {
                 },
             });
             let cur = s.cursor_at(c);
+            let hov = if s.drag.is_none() { s.hit_slot(c, 9.0 / s.view.zoom) } else { None };
+            let redraw = hov != s.hover;
+            s.hover = hov;
             drop(s);
+            if redraw {
+                area.queue_draw();
+            }
             if area.cursor().and_then(|k| k.name()).as_deref() != cur {
                 area.set_cursor_from_name(cur);
             }
@@ -1985,6 +1993,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         cr.restore().ok();
         // "Add input" sockets are drawn after the clip so the ring stays whole.
         let mut add: Option<(f64, f64)> = None;
+        let mut hot: Option<(f64, f64, u32, f64)> = None;
 
         // Slots
         cr.save().ok();
@@ -2000,6 +2009,11 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                 let faint = shadowed && !connected.contains(&(i, si));
                 rgb(cr, type_color(&slot.ty));
                 let bare = slot.label.is_empty() && slot.ty.is_empty();
+                // Pointer in the dot's crosshairs (every socket, widget inputs included): the
+                // effect is painted after the clip below so it isn't cut at the node edge.
+                if s.drag.is_none() && !bare && s.hover == Some((i, out, si)) {
+                    hot = Some((px, py, type_color(&slot.ty), if faint { 3.2 } else { 5.0 }));
+                }
                 if bare {
                     add = Some((px, py));
                 } else if faint {
@@ -2015,15 +2029,6 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                     }
                     cr.fill().ok();
                     cr.set_fill_rule(gtk::cairo::FillRule::Winding);
-                }
-                if s.drag.is_none() && !bare {
-                    let hp = s.view.to_canvas(s.pointer);
-                    if (px - hp.0).hypot(py - hp.1) <= 5.0 / v.zoom {
-                        rgba(cr, 0xffffff, 0.8);
-                        cr.set_line_width(1.5);
-                        cr.arc(px, py, 7.5, 0.0, 2.0 * PI);
-                        cr.stroke().ok();
-                    }
                 }
                 // Ring the socket a dragged wire would land in (the free end's side).
                 if let Some(Drag::Link(d)) = &s.drag {
@@ -2100,6 +2105,34 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             }
         }
         cr.restore().ok();
+        if let Some((px, py, col, r)) = hot {
+            // Drop any leftover path: otherwise `arc` joins it with a stray line from its current point.
+            cr.new_path();
+            match HOVER_FX.with(|c| c.borrow().clone()).as_str() {
+                "off" => {}
+                "outline" => {
+                    rgba(cr, 0xffffff, 0.8);
+                    cr.set_line_width(1.5);
+                    cr.arc(px, py, r + 2.5, 0.0, 2.0 * PI);
+                    cr.stroke().ok();
+                }
+                "glow" => {
+                    for (g, a) in [(r * 2.4, 0.15), (r * 1.8, 0.3)] {
+                        rgba(cr, col, a);
+                        cr.arc(px, py, g, 0.0, 2.0 * PI);
+                        cr.fill().ok();
+                    }
+                    rgb(cr, col);
+                    cr.arc(px, py, r, 0.0, 2.0 * PI);
+                    cr.fill().ok();
+                }
+                _ => {
+                    rgb(cr, col);
+                    cr.arc(px, py, r * 1.6, 0.0, 2.0 * PI);
+                    cr.fill().ok();
+                }
+            }
+        }
         if let Some((px, py)) = add {
             // Dashed ring: drag a wire here to add a parameter to the subgraph.
             rgb(cr, 0x8ad0a0);
@@ -2300,6 +2333,12 @@ fn dom_rows(s: &State, w: f64, h: f64) -> Vec<(String, String, f64, f64, f64, f6
         }
     }
     out
+}
+
+thread_local!(static HOVER_FX: std::cell::RefCell<String> = std::cell::RefCell::new("expand".into()));
+/// `ComfyGNOME.SlotHover`: `expand`|`glow`|`outline`|`off`, the dot's look under the pointer.
+pub fn set_hover_fx(m: &str) {
+    HOVER_FX.with(|c| *c.borrow_mut() = if m.is_empty() { "expand".into() } else { m.into() });
 }
 
 pub fn set_resize_left(on: bool) {

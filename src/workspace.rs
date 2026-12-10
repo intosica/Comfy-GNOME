@@ -42,6 +42,9 @@ pub struct Workspace {
     monitor: gtk::Label,
     monitor_detail: gtk::Label,
     monitor_btn: gtk::MenuButton,
+    /// Last monitor sample `(RAM %, swap used bytes)` and the running job's watch.
+    mem: Rc<std::cell::Cell<(f64, f64)>>,
+    run_watch: Rc<RefCell<Option<RunWatch>>>,
     preview: gtk::Picture,
     preview_caption: gtk::Label,
     preview_empty: gtk::Box,
@@ -741,7 +744,11 @@ impl Workspace {
         let mon_btn = gtk::MenuButton::builder().child(&mon_box).always_show_arrow(false).tooltip_text("Backend system monitor (DaSiWa nodes)").build();
         let mon_pop = gtk::Popover::new();
         let mon_detail = gtk::Label::builder().xalign(0.0).wrap(true).build();
-        mon_pop.set_child(Some(&mon_detail));
+        let mon_free = gtk::Button::with_label("Free memory (unload models)");
+        let mon_col = gtk::Box::new(gtk::Orientation::Vertical, 8);
+        mon_col.append(&mon_detail);
+        mon_col.append(&mon_free);
+        mon_pop.set_child(Some(&mon_col));
         mon_btn.set_popover(Some(&mon_pop));
         mon_btn.set_visible(false);
         // Right-hand properties panel (`reference/Toggle Properties Panel/`): hidden by
@@ -951,6 +958,8 @@ impl Workspace {
             monitor,
             monitor_detail: mon_detail.clone(),
             monitor_btn: mon_btn.clone(),
+            mem: Default::default(),
+            run_watch: Default::default(),
             preview,
             preview_caption,
             preview_empty,
@@ -1024,6 +1033,10 @@ impl Workspace {
             run.connect_clicked(move |_| me.queue_prompt(tabmenu::shift_down()));
             let me = ws.clone();
             save.connect_clicked(move |_| me.save_active());
+        }
+        {
+            let me = ws.clone();
+            mon_free.connect_clicked(move |_| me.free_vram());
             let me = ws.clone();
             open_wf.connect_clicked(move |_| me.open_file_dialog());
             let me = ws.clone();
@@ -2013,6 +2026,12 @@ impl Workspace {
         );
         if let Some(swap) = data["swap"]["percent"].as_f64() {
             detail += &format!(" · swap {swap:.0}%");
+        }
+        let mem = (ram["percent"].as_f64().unwrap_or(0.0), data["swap"]["used"].as_f64().unwrap_or(0.0));
+        self.mem.set(mem);
+        if let Some(w) = self.run_watch.borrow_mut().as_mut() {
+            w.peak_ram = w.peak_ram.max(mem.0);
+            w.peak_swap = w.peak_swap.max(mem.1);
         }
         for (i, g) in data["gpus"].as_array().into_iter().flatten().enumerate() {
             detail += &format!(
@@ -4088,7 +4107,7 @@ impl Workspace {
             me.set_snap(always, grid);
             // Litegraph's enum: -1 hidden, 0 straight, 1 linear, 2 spline (the default).
             me.set_link_mode(v.get("Comfy.LinkRenderMode").and_then(Value::as_i64).map_or(2, |m| m as i32));
-            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::BATCH_STEP, settings::LORA_ROWS] {
+            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS] {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));
@@ -4255,6 +4274,8 @@ impl Workspace {
                 self.refresh_queue();
             }
             ExecutionStart { prompt_id } => {
+                let (ram, swap) = self.mem.get();
+                self.run_watch.replace(Some(RunWatch { t0: std::time::Instant::now(), swap0: swap, peak_ram: ram, peak_swap: swap }));
                 self.progress.set_fraction(0.0);
                 self.progress.set_visible(false);
                 self.append_log(&format!("[ws] prompt {prompt_id} started"));
@@ -4305,6 +4326,9 @@ impl Workspace {
                 self.update_monitor(&data);
             }
             Other { kind, data } if kind == "execution_success" => {
+                if let Some(w) = self.run_watch.take() {
+                    self.append_log(&w.report());
+                }
                 self.refresh_queue();
                 self.d2_success(data["prompt_id"].as_str().unwrap_or_default());
             }
@@ -4419,5 +4443,42 @@ mod tests {
     #[test]
     fn strip_ansi() {
         assert_eq!(super::strip_ansi("\x1b[32m[INFO]\x1b[0m hi \x1b[1;31mX"), "[INFO] hi X");
+    }
+}
+
+/// One job's wall time and memory, from the DaSiWa monitor: a run that pushes the backend into
+/// swap is what makes the next one slower (models are paged back in from disk).
+struct RunWatch {
+    t0: std::time::Instant,
+    swap0: f64,
+    peak_ram: f64,
+    peak_swap: f64,
+}
+
+impl RunWatch {
+    fn report(&self) -> String {
+        let t = self.t0.elapsed().as_secs();
+        let grew = (self.peak_swap - self.swap0) / 1073741824.0;
+        let mut s = format!("[run] finished in {}:{:02}", t / 60, t % 60);
+        if self.peak_ram > 0.0 {
+            s += &format!(" · peak RAM {:.0}%", self.peak_ram);
+        }
+        if grew >= 1.0 {
+            s += &format!(
+                "\n[run] ⚠ swap grew {grew:.1} GB during this run: models were paged out, so loads (and the next run) get slower. \
+                 Close memory-heavy apps or use Free memory in the CPU/RAM menu."
+            );
+        }
+        s
+    }
+}
+
+#[cfg(test)]
+mod run_watch_tests {
+    #[test]
+    fn swap_warning() {
+        let w = |g: f64| super::RunWatch { t0: std::time::Instant::now(), swap0: 1e9, peak_ram: 91.0, peak_swap: 1e9 + g * 1073741824.0 }.report();
+        assert!(w(0.5).starts_with("[run] finished in 0:00 · peak RAM 91%") && !w(0.5).contains("swap grew"));
+        assert!(w(3.0).contains("swap grew 3.0 GB"));
     }
 }

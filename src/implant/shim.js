@@ -16,6 +16,17 @@
     let t;
     return Promise.race([p, new Promise((r) => (t = setTimeout(() => { console.warn(`timed out: ${typeof what === "function" ? what() : what}`); r(); }, ms)))]).finally(() => clearTimeout(t));
   };
+  // WebKitGTK decodes a video given to <img> (pysssss "Show Image On Menu"/Image Feed do that on
+  // every `executed` of a video save) frame by frame into RAM and never frees it: ~1.2 GB per
+  // 9 MB mp4, which pushed models into swap and slowed runs. Nothing here is ever seen, so a
+  // video URL on an image loads nothing.
+  const VIDEO = /\.(mp4|webm|mov|mkv|m4v|avi)(?=$|[&#?])/i;
+  const srcDesc = Object.getOwnPropertyDescriptor(HTMLImageElement.prototype, "src");
+  Object.defineProperty(HTMLImageElement.prototype, "src", { ...srcDesc, set(v) { srcDesc.set.call(this, VIDEO.test(String(v)) ? "" : v); } });
+  const setAttr = Element.prototype.setAttribute;
+  Element.prototype.setAttribute = function (k, v) {
+    return setAttr.call(this, k, this instanceof HTMLImageElement && /^src$/i.test(k) && VIDEO.test(String(v)) ? "" : v);
+  };
   window.addEventListener("error", (e) => log("error", [e.error || e.message]));
   window.addEventListener("unhandledrejection", (e) => log("error", [e.reason]));
 
