@@ -507,6 +507,8 @@ pub struct Canvas {
     on_widget: Rc<RefCell<Option<WidgetCb>>>,
     /// A wire was dropped on empty canvas: (source node, slot, from output?, type, drop pos).
     on_link_menu: Rc<RefCell<Option<Box<dyn Fn(&str, usize, bool, &str, (f64, f64))>>>>,
+    /// Title double-clicked and edited in place: (node id, new title).
+    on_rename: Rc<RefCell<Option<Box<dyn Fn(&str, String)>>>>,
     /// A graph was set before the widget had a size: fit as soon as it does.
     pending_fit: Rc<Cell<bool>>,
     /// REST base for prompt autocomplete (set by the workspace once connected).
@@ -524,6 +526,7 @@ impl Canvas {
             on_context: Rc::default(),
             on_widget: Rc::default(),
             on_link_menu: Rc::default(),
+            on_rename: Rc::default(),
             pending_fit: Rc::default(),
             api_base: Rc::default(),
         };
@@ -587,6 +590,11 @@ impl Canvas {
     /// Double-click: node id (subgraph drill-in) or "" on empty space; second arg is the canvas position.
     pub fn connect_activate(&self, f: impl Fn(&str, (f64, f64)) + 'static) {
         *self.on_activate.borrow_mut() = Some(Box::new(f));
+    }
+
+    /// Double-click on a node's title text: rename it in place (Enter saves, clicking off cancels).
+    pub fn connect_rename(&self, f: impl Fn(&str, String) + 'static) {
+        *self.on_rename.borrow_mut() = Some(Box::new(f));
     }
 
     /// A node moved or a wire was connected/disconnected (edits to persist).
@@ -945,6 +953,25 @@ impl Canvas {
         s.nodes.iter().find(|n| s.sel.contains(&n.id)).and_then(|n| n.bgcolor)
     }
 
+    /// Current on-canvas size of a node (grown by layout), if shown.
+    pub fn node_size(&self, id: &str) -> Option<(f64, f64)> {
+        self.state.borrow().nodes.iter().find(|n| n.id == id).map(|n| n.size)
+    }
+
+    /// Whether `id` can take exactly `size`: wide enough for the resize grip and tall
+    /// enough for its own content at that width.
+    pub fn fits_size(&self, id: &str, (w, h): (f64, f64)) -> bool {
+        let s = self.state.borrow();
+        let Some(n) = s.nodes.iter().find(|n| n.id == id && n.io.is_none() && !n.reroute) else { return false };
+        if w < 120.0 || h < 44.0 {
+            return false;
+        }
+        let mut t = n.clone();
+        t.size = (w, 1.0);
+        t.relayout();
+        t.size.1 <= h + 0.5
+    }
+
     pub fn select(&self, ids: &[String]) {
         let mut s = self.state.borrow_mut();
         s.sel = ids.iter().cloned().collect();
@@ -1119,7 +1146,7 @@ impl Canvas {
 
         // Double-click: activate (open subgraph).
         let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).build();
-        let (st, cb) = (self.state.clone(), self.on_activate.clone());
+        let (st, cb, rn, area) = (self.state.clone(), self.on_activate.clone(), self.on_rename.clone(), self.area.clone());
         click.connect_pressed(move |_, n, x, y| {
             if n != 2 {
                 return;
@@ -1128,6 +1155,21 @@ impl Canvas {
                 let s = st.borrow();
                 let c = s.view.to_canvas((x, y));
                 let hit = s.order.iter().rev().map(|&i| &s.nodes[i]).find(|n| n.contains(c));
+                // Title text (right of the collapse / subgraph square, which keeps its
+                // double-click-to-enter): rename in place.
+                if let Some(n) = hit.filter(|n| n.io.is_none() && !n.reroute && c.1 <= n.pos.1 && c.0 > n.pos.0 + TITLE_H) {
+                    let (a, b) = (s.view.to_screen((n.pos.0, n.pos.1 - TITLE_H)), s.view.to_screen((n.pos.0 + n.size.0, n.pos.1)));
+                    let r = [a.0 as i32, a.1 as i32, (b.0 - a.0) as i32, (b.1 - a.1) as i32];
+                    let (id, rn) = (n.id.clone(), rn.clone());
+                    let title = n.title.clone();
+                    drop(s);
+                    widgets::edit_title(&area, r, &title, move |t| {
+                        if let Some(f) = rn.borrow().as_ref() {
+                            f(&id, t);
+                        }
+                    });
+                    return;
+                }
                 // On a widget row: no activation. On a node: its id. Empty space: "".
                 (hit.map_or(Some(String::new()), |n| n.widget_at(c).is_none().then(|| n.id.clone())), c)
             };

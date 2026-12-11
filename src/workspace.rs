@@ -2346,23 +2346,19 @@ impl Workspace {
         let next = nav("cg-go-next-symbolic", gtk::Align::End, 1, "Next image");
         overlay.add_overlay(&prev);
         overlay.add_overlay(&next);
-        // ▲ ▼: the previous / next queue run (only when opened from the queue).
-        let vnav = |icon: &str, valign: gtk::Align, tip: &str| {
-            let b = gtk::Button::builder()
+        // ▲ ▼: the previous / next queue run (only when opened from the queue), in their own
+        // rows above and below the picture so they never cover it.
+        let vnav = |icon: &str, tip: &str| {
+            gtk::Button::builder()
                 .icon_name(icon)
                 .halign(gtk::Align::Center)
-                .valign(valign)
-                .margin_top(10)
-                .margin_bottom(10)
                 .tooltip_text(tip)
                 .css_classes(["osd", "circular"])
                 .visible(jobs.len() > 1)
-                .build();
-            overlay.add_overlay(&b);
-            b
+                .build()
         };
-        let up = vnav("cg-pan-up-symbolic", gtk::Align::Start, "Previous queue item (Up)");
-        let down = vnav("cg-pan-down-symbolic", gtk::Align::End, "Next queue item (Down)");
+        let up = vnav("cg-pan-up-symbolic", "Previous queue item (Up)");
+        let down = vnav("cg-pan-down-symbolic", "Next queue item (Down)");
 
         // Caption outside the picture, above or below per setting.
         let col = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).margin_top(24).margin_bottom(24).margin_start(48).margin_end(48).build();
@@ -2370,7 +2366,9 @@ impl Workspace {
         if above {
             col.append(&caption);
         }
+        col.append(&up);
         col.append(&overlay);
+        col.append(&down);
         col.append(&tools);
         if !above {
             col.append(&caption);
@@ -2802,6 +2800,13 @@ impl Workspace {
                     } else {
                         me.open_node(&d, id);
                     }
+                }
+            });
+            let me = self.clone();
+            let weak = Rc::downgrade(&doc);
+            canvas.connect_rename(move |id, t| {
+                if let Some(d) = weak.upgrade() {
+                    me.set_title(&d, id, t);
                 }
             });
             // Right click: node / group / canvas menu.
@@ -4298,7 +4303,7 @@ impl Workspace {
             me.set_snap(always, grid);
             // Litegraph's enum: -1 hidden, 0 straight, 1 linear, 2 spline (the default).
             me.set_link_mode(v.get("Comfy.LinkRenderMode").and_then(Value::as_i64).map_or(2, |m| m as i32));
-            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS] {
+            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY] {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));

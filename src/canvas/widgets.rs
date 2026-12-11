@@ -686,6 +686,23 @@ fn popover(area: &gtk::DrawingArea, r: [i32; 4]) -> gtk::Popover {
     p
 }
 
+/// Node title editor: Enter saves; Esc or clicking anywhere else cancels.
+pub fn edit_title(area: &gtk::DrawingArea, r: [i32; 4], text: &str, commit: impl Fn(String) + 'static) {
+    let p = popover(area, r);
+    let e = gtk::Entry::builder().text(text).width_chars((text.chars().count() as i32 + 4).clamp(16, 48)).build();
+    let pw = p.downgrade();
+    e.connect_activate(move |e| {
+        let t = e.text().to_string();
+        if let Some(p) = pw.upgrade() {
+            p.popdown();
+        }
+        commit(t);
+    });
+    p.set_child(Some(&e));
+    p.popup();
+    e.grab_focus();
+}
+
 /// Number entry; commits when the popover closes with a changed value.
 #[allow(clippy::too_many_arguments)]
 pub fn edit_number(area: &gtk::DrawingArea, r: [i32; 4], v: f64, min: f64, max: f64, step: f64, digits: u32, commit: impl Fn(f64) + 'static) {

@@ -361,7 +361,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             text_editor_row(d, &g);
             caption_row(d, &g);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 7] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 8] = [
                 (SLOT_HOVER, "Socket hover", "Input/output dot under the pointer (widget inputs like find1/replace1 too): grow like ComfyUI, glow, outline ring, or nothing", &["Expand", "Glow", "Outline", "Off"], &["expand", "glow", "outline", "off"]),
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
@@ -369,6 +369,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
                 (BATCH_STEP, "Batch count arrows", "The +/- beside Run: double/halve like ComfyUI (1, 2, 4, 8…), or step by one", &["Double / halve", "Step by 1"], &["double", "one"]),
                 (RESIZE_GRIP, "Resize corner size", "The triangle at a node's bottom corner: shrinks and grows with zoom like ComfyUI, or stays one size on screen", &["Follows zoom", "Static"], &["zoom", "fixed"]),
                 (LORA_ROWS, "LoRA Manager rows", "Lora Loader (LoraManager): the extension's own editor in the node, or our simpler canvas list", &["Extension's editor", "Canvas list"], &["page", "canvas"]),
+                (SIZE_COPY, "Copy / paste node size", "Node menu: Copy Size, then Paste Size on the same kind of node or any node that can be resized to match", &["Show", "Hide"], &["on", "off"]),
             ];
             for (key, title, sub, opts, vals) in rows {
                 let cur = d.values.borrow().get(key).and_then(Value::as_str).and_then(|c| vals.iter().position(|v| *v == c)).unwrap_or(0);
@@ -714,6 +715,12 @@ pub fn batch_step(cur: f64, up: bool) -> f64 {
     }
 }
 pub const LORA_ROWS: &str = "ComfyGNOME.LoraRows";
+/// `on`|`off`: node menu "Copy Size" / "Paste Size".
+pub const SIZE_COPY: &str = "ComfyGNOME.NodeSizeCopy";
+thread_local!(static SIZE_COPY_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+pub fn size_copy() -> bool {
+    SIZE_COPY_ON.with(std::cell::Cell::get)
+}
 
 thread_local! {
     static LINK_CFG: std::cell::RefCell<(String, String)> = std::cell::RefCell::new(("menu".into(), "always".into()));
@@ -745,6 +752,7 @@ pub fn apply_gnome(key: &str, v: &Value) {
         SLOT_HOVER => crate::canvas::set_hover_fx(s),
         RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),
+        SIZE_COPY => SIZE_COPY_ON.with(|c| c.set(s != "off")),
         _ => return,
     }
     link_refresh();

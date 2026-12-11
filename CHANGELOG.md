@@ -6,6 +6,15 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.14] — 2026-12-11
+
+### Added
+- Double-click a node's title to rename it (Enter saves, Esc or clicking elsewhere cancels); double-clicking the subgraph square still enters the subgraph.
+- Node menu: Copy Size / Paste Size. Paste only appears for nodes of the same type or nodes whose contents fit that size. Can be hidden in Settings → Comfy-GNOME → Canvas.
+
+### Changed
+- Queue image viewer: the ▲ ▼ buttons sit above and below the picture instead of over it.
+
 ## [0.2.0-beta.13] — 2026-12-11
 
 ### Added

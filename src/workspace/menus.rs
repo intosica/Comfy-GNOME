@@ -300,6 +300,28 @@ impl Workspace {
         }
         let s = ids.clone();
         e.push(item("Resize", self.act(doc, move |w, d| w.resize_nodes(d, &s))));
+        if super::settings::size_copy() {
+            let i = id.clone();
+            let ty = n.ty.clone();
+            e.push(item("Copy Size", self.act(doc, move |_, d| {
+                let sz = d.borrow().canvas.node_size(&i);
+                if let Some(sz) = sz {
+                    SIZE_CLIP.with(|c| *c.borrow_mut() = Some((ty.clone(), sz)));
+                }
+            })));
+            // Only offered where it can apply: the same node type, or a node whose content
+            // still fits at that size.
+            if let Some((ty, sz)) = SIZE_CLIP.with(|c| c.borrow().clone()) {
+                let fit: Vec<String> = {
+                    let d = doc.borrow();
+                    let g = graph_ref(&d);
+                    ids.iter().filter(|i| g.node(i).is_some_and(|m| m.ty == ty) || d.canvas.fits_size(i, sz)).cloned().collect()
+                };
+                if !fit.is_empty() {
+                    e.push(item(&format!("Paste Size ({} × {})", sz.0.round(), sz.1.round()), self.act(doc, move |w, d| w.paste_size(d, &fit, sz))));
+                }
+            }
+        }
         let s = ids.clone();
         e.push(item(if n.collapsed { "Expand" } else { "Collapse" }, self.act(doc, move |w, d| w.collapse(d, &s))));
         let s = ids.clone();
@@ -508,6 +530,18 @@ impl Workspace {
             let mut d = doc.borrow_mut();
             for n in graph_mut(&mut d).nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
                 n.size.1 = 1.0;
+            }
+        }
+        self.edited(doc);
+        self.sync_doc(doc);
+    }
+
+    fn paste_size(&self, doc: &DocRef, ids: &[String], size: (f64, f64)) {
+        self.sync_doc(doc);
+        {
+            let mut d = doc.borrow_mut();
+            for n in graph_mut(&mut d).nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
+                n.size = size;
             }
         }
         self.edited(doc);
@@ -1499,3 +1533,5 @@ mod tests {
         assert_eq!(unique_set_name(&g, "p"), "p");
     }
 }
+
+thread_local!(static SIZE_CLIP: std::cell::RefCell<Option<(String, (f64, f64))>> = const { std::cell::RefCell::new(None) });
