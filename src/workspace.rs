@@ -120,6 +120,9 @@ use menus::{danger, item, item_i, Entry};
 type DocRef = Rc<RefCell<Doc>>;
 
 /// One open workflow file = one tab, with its own canvas and subgraph path.
+/// A finished queue run in the lightbox: (pictures as (name, query), first shown, prompt id).
+type Job = (Vec<(String, String)>, usize, String);
+
 struct Doc {
     file: String,
     wf: workflow::Workflow,
@@ -1513,6 +1516,7 @@ impl Workspace {
         match path.last() {
             None => {
                 graph_view::sync(&mut d.wf.root, &nodes, &links, &groups);
+                d.wf.root.reroutes = canvas.reroutes();
                 // Persist the viewport like the web frontend (`extra.ds`): litegraph draws
                 // `(pos + offset) * scale`, ours is `pos * zoom + off`.
                 let ds = serde_json::json!({"scale": zoom, "offset": [off.0 / zoom, off.1 / zoom]});
@@ -1523,6 +1527,7 @@ impl Workspace {
             Some(p) => {
                 if let Some(sg) = d.wf.subgraphs.get_mut(p) {
                     graph_view::sync(&mut sg.graph, &nodes, &links, &groups);
+                    sg.graph.reroutes = canvas.reroutes();
                     // The boundaries move like nodes; their rect is the saved `bounding`.
                     for n in &nodes {
                         let r = Some([n.pos.0, n.pos.1, n.size.0, n.size.1]);
@@ -1728,9 +1733,9 @@ impl Workspace {
         // Finished runs, newest first, grouped by day like the web UI's history list.
         let mut day = String::new();
         // Up / Down in the lightbox walk these: every finished run with pictures, list order.
-        let jobs: Rc<Vec<(Vec<(String, String)>, usize)>> = Rc::new(
+        let jobs: Rc<Vec<Job>> = Rc::new(
             hist.iter().rev().filter(|r| !r.images.is_empty())
-                .map(|r| (r.images.iter().map(|i| (i.filename.clone(), i.query())).collect(), r.cover().unwrap_or(0)))
+                .map(|r| (r.images.iter().map(|i| (i.filename.clone(), i.query())).collect(), r.cover().unwrap_or(0), r.prompt_id.clone()))
                 .collect(),
         );
         let mut job_at = 0usize;
@@ -2228,16 +2233,42 @@ impl Workspace {
     /// Full-size image over the dimmed workspace (`reference/Image Preview.png`): the picture
     /// floats on a scrim added to the window's overlay; a click anywhere off the picture and its
     /// buttons closes it. The file name sits outside the picture (`ComfyGNOME.PreviewCaption`).
+    /// Selects the queue sidebar row of run `id` (alone) and scrolls it into view, without
+    /// taking focus — the lightbox keeps its keys.
+    fn highlight_queue_row(&self, id: &str) {
+        let list = &self.queue_list;
+        let mut i = 0;
+        while let Some(row) = list.row_at_index(i) {
+            i += 1;
+            if row.widget_name() != id {
+                continue;
+            }
+            list.unselect_all();
+            list.select_row(Some(&row));
+            let sw = list.ancestor(gtk::ScrolledWindow::static_type()).and_downcast::<gtk::ScrolledWindow>();
+            if let (Some(sw), Some(b)) = (sw, row.compute_bounds(list)) {
+                let adj = sw.vadjustment();
+                let (top, bot) = (b.y() as f64, (b.y() + b.height()) as f64);
+                if top < adj.value() {
+                    adj.set_value(top);
+                } else if bot > adj.value() + adj.page_size() {
+                    adj.set_value(bot - adj.page_size());
+                }
+            }
+            return;
+        }
+    }
+
     fn show_lightbox(&self, items: &[(String, String)], start: usize) {
-        self.show_lightbox_jobs(Rc::new(vec![(items.to_vec(), start)]), 0)
+        self.show_lightbox_jobs(Rc::new(vec![(items.to_vec(), start, String::new())]), 0)
     }
 
     /// `jobs`: one (pictures, first shown) per queue run. Left / Right step through a run's
     /// pictures (the "1/N"), Up / Down / the wheel / the ▲ ▼ buttons move to another run.
-    fn show_lightbox_jobs(&self, jobs: Rc<Vec<(Vec<(String, String)>, usize)>>, job_start: usize) {
+    fn show_lightbox_jobs(&self, jobs: Rc<Vec<Job>>, job_start: usize) {
         let client = self.client.borrow().clone();
         let Some(host) = self.root.ancestor(gtk::Overlay::static_type()).and_downcast::<gtk::Overlay>() else { return };
-        let Some((first, start)) = jobs.get(job_start).filter(|j| !j.0.is_empty()).cloned() else { return };
+        let Some((first, start, _)) = jobs.get(job_start).filter(|j| !j.0.is_empty()).cloned() else { return };
         let job = Rc::new(std::cell::Cell::new(job_start));
         static CSS: std::sync::Once = std::sync::Once::new();
         CSS.call_once(|| {
@@ -2405,7 +2436,7 @@ impl Workspace {
         // Another run: its own pictures, from its cover; the 1/N controls follow its count.
         let step_job: Rc<dyn Fn(i32)> = {
             let (jobs, job, items, at, load) = (jobs.clone(), job.clone(), items.clone(), at.clone(), load.clone());
-            let (prev, next, bc) = (prev.clone(), next.clone(), bc.clone());
+            let (prev, next, bc, me) = (prev.clone(), next.clone(), bc.clone(), self.clone());
             let sync = move |n: usize| {
                 prev.set_visible(n > 1);
                 next.set_visible(n > 1);
@@ -2418,11 +2449,12 @@ impl Workspace {
                     return;
                 }
                 let j = (job.get() as i32 + d).rem_euclid(n) as usize;
-                let (list, cover) = jobs[j].clone();
+                let (list, cover, id) = jobs[j].clone();
                 if list.is_empty() {
                     return;
                 }
                 job.set(j);
+                me.highlight_queue_row(&id);
                 at.set(cover.min(list.len() - 1));
                 sync(list.len());
                 *items.borrow_mut() = list;
@@ -3289,7 +3321,7 @@ impl Workspace {
             d.rendered = d.path.clone();
             changed
         };
-        let (canvas, nodes, links, groups, saved_view) = {
+        let (canvas, nodes, links, groups, saved_view, reroutes) = {
             let d = doc.borrow();
             let def = d.path.last().and_then(|p| d.wf.subgraphs.get(p));
             let graph = def.map(|s| &s.graph).unwrap_or(&d.wf.root);
@@ -3306,7 +3338,7 @@ impl Workspace {
                     // litegraph offset is in canvas units (see sync_doc).
                     Some((scale, (off.first()?.as_f64()? * scale, off.get(1)?.as_f64()? * scale)))
                 });
-            (d.canvas.clone(), nodes, links, groups, saved_view)
+            (d.canvas.clone(), nodes, links, groups, saved_view, graph.reroutes.clone())
         };
         self.show_trail(doc);
         // A re-render (widget edit, new socket, subgraph growth…) must not yank the view;
@@ -3314,6 +3346,7 @@ impl Workspace {
         let first = depth_changed || canvas.scene().0.is_empty();
         let view = canvas.view();
         canvas.set_graph(nodes, links, groups);
+        canvas.set_reroutes(reroutes);
         match (first, saved_view) {
             (true, Some((zoom, off))) => canvas.set_view(zoom, off), // opened tab: file viewport
             (true, None) => {}                                        // new depth: keep the auto-fit

@@ -226,6 +226,11 @@ pub enum Hit {
     /// A widget row inside a node (node id, row index).
     Widget(String, usize),
     Group(usize),
+    /// A native reroute dot (id).
+    Reroute(i64),
+    /// A wire: link index, the reroute ending the clicked segment (`None` = the target
+    /// input), and the canvas point.
+    Wire(usize, Option<i64>, (f64, f64)),
     Empty,
 }
 
@@ -236,6 +241,8 @@ pub struct Link {
     pub from_slot: usize,
     pub to: usize,
     pub to_slot: usize,
+    /// Native reroute nearest the target ([`crate::workflow::Link::parent`]).
+    pub parent: Option<i64>,
 }
 
 enum Drag {
@@ -245,6 +252,8 @@ enum Drag {
     /// Pressed on the minimap: the view follows the pointer.
     Mini,
     Link(LinkDrag),
+    /// Moving a native reroute; `grab` is the pointer offset, `start` the position at press.
+    Reroute { id: i64, grab: (f64, f64), start: (f64, f64), created: bool },
     /// Rubber-band selection (ctrl + drag on empty canvas, as in litegraph).
     Band { start: (f64, f64), end: (f64, f64) },
     /// Dragging a group's title bar moves the group and the nodes it holds.
@@ -274,6 +283,9 @@ struct LinkDrag {
     /// Anything added or removed during this drag (a wire pulled off a socket
     /// counts, so dropping it on nothing leaves the connection deleted).
     changed: bool,
+    /// Reroute the new wire leaves from (shift-drag off a reroute, or a wire pulled off
+    /// an input keeps its route).
+    parent: Option<i64>,
 }
 
 #[derive(Default)]
@@ -284,6 +296,9 @@ struct State {
     order: Vec<usize>,
     links: Vec<Link>,
     groups: Vec<Group>,
+    /// Native reroutes (link midpoints). Ones no wire passes through are not drawn and
+    /// not saved.
+    reroutes: Vec<crate::workflow::Reroute>,
     drag: Option<Drag>,
     pointer: (f64, f64),
     /// Socket in the pointer's crosshairs `(node, out, slot)`: drawn per `ComfyGNOME.SlotHover`.
@@ -447,6 +462,87 @@ impl State {
         })
     }
 
+    /// Reroute positions a wire passes, origin side first.
+    fn route(&self, l: &Link) -> Vec<(i64, (f64, f64))> {
+        let mut ids = crate::workflow::reroute_chain(&self.reroutes, l.parent);
+        ids.reverse();
+        ids.into_iter().filter_map(|id| Some((id, self.reroutes.iter().find(|r| r.id == id)?.pos))).collect()
+    }
+
+    /// Wire geometry: socket, reroutes…, socket.
+    fn wire(&self, l: &Link) -> Option<(Vec<(f64, f64)>, Vec<i64>)> {
+        let (a, b) = (self.nodes.get(l.from)?, self.nodes.get(l.to)?);
+        let r = self.route(l);
+        let mut pts = vec![a.slot_pos(true, l.from_slot)];
+        pts.extend(r.iter().map(|x| x.1));
+        pts.push(b.slot_pos(false, l.to_slot));
+        Some((pts, r.into_iter().map(|x| x.0).collect()))
+    }
+
+    /// Reroute dot under `p` (only ones a wire passes through).
+    fn hit_reroute(&self, p: (f64, f64)) -> Option<i64> {
+        let used: HashSet<i64> = self.links.iter().flat_map(|l| crate::workflow::reroute_chain(&self.reroutes, l.parent)).collect();
+        self.reroutes.iter().rev().find(|r| used.contains(&r.id) && (r.pos.0 - p.0).hypot(r.pos.1 - p.1) <= REROUTE_R).map(|r| r.id)
+    }
+
+    /// Wire segment under `p`: link index and the reroute ending that segment (`None`:
+    /// the segment into the target input).
+    fn hit_wire(&self, p: (f64, f64), tol: f64) -> Option<(usize, Option<i64>)> {
+        for (li, l) in self.links.iter().enumerate().rev() {
+            let Some((pts, ids)) = self.wire(l) else { continue };
+            for (k, w) in pts.windows(2).enumerate() {
+                let poly = wire_points(self.link_mode, w[0], w[1]);
+                if poly.windows(2).any(|q| seg_dist(p, q[0], q[1]) <= tol) {
+                    return Some((li, ids.get(k).copied()));
+                }
+            }
+        }
+        None
+    }
+
+    /// litegraph `createReroute`: a new reroute in front of `before` (a reroute, or the
+    /// link's own last segment), spliced into every chain running through that segment.
+    fn split_wire(&mut self, li: usize, before: Option<i64>, pos: (f64, f64)) -> Option<i64> {
+        let l = *self.links.get(li)?;
+        let bp = match before {
+            Some(b) => self.reroutes.iter().find(|r| r.id == b)?.parent,
+            None => l.parent,
+        };
+        let id = self.reroutes.iter().map(|r| r.id).max().unwrap_or(0) + 1;
+        let chains: Vec<(usize, Vec<i64>)> = match before {
+            Some(b) => self
+                .links
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (i, crate::workflow::reroute_chain(&self.reroutes, x.parent)))
+                .filter(|(_, c)| c.contains(&b))
+                .collect(),
+            None => vec![(li, crate::workflow::reroute_chain(&self.reroutes, l.parent))],
+        };
+        for (i, chain) in chains {
+            if self.links[i].parent == bp {
+                self.links[i].parent = Some(id);
+            }
+            for r in self.reroutes.iter_mut().filter(|r| chain.contains(&r.id) && r.parent == bp) {
+                r.parent = Some(id);
+            }
+        }
+        self.reroutes.push(crate::workflow::Reroute { id, parent: bp, pos, raw: Value::Null });
+        Some(id)
+    }
+
+    /// litegraph `removeReroute`: whatever hung off it now hangs off its parent.
+    fn remove_reroute(&mut self, id: i64) {
+        let Some(at) = self.reroutes.iter().position(|r| r.id == id) else { return };
+        let parent = self.reroutes.remove(at).parent;
+        for r in self.reroutes.iter_mut().filter(|r| r.parent == Some(id)) {
+            r.parent = parent;
+        }
+        for l in self.links.iter_mut().filter(|l| l.parent == Some(id)) {
+            l.parent = parent;
+        }
+    }
+
     /// Topmost socket on the `out` side that the dragged wire may land on.
     fn hit_target(&self, p: (f64, f64), r: f64, ty: &str, out: bool) -> Option<(usize, usize)> {
         for &i in self.order.iter().rev() {
@@ -473,9 +569,9 @@ impl State {
         let Some((other, slot)) = self.hit_target(d.to, r, &d.ty, !d.out) else { return false };
         if d.out {
             self.links.retain(|l| !(l.to == other && l.to_slot == slot));
-            self.links.push(Link { from: d.node, from_slot: d.slot, to: other, to_slot: slot });
+            self.links.push(Link { from: d.node, from_slot: d.slot, to: other, to_slot: slot, parent: d.parent });
         } else {
-            self.links.push(Link { from: other, from_slot: slot, to: d.node, to_slot: d.slot });
+            self.links.push(Link { from: other, from_slot: slot, to: d.node, to_slot: d.slot, parent: None });
         }
         d.changed = true;
         true
@@ -564,6 +660,45 @@ impl Canvas {
         drop(s);
         self.pending_fit.set(true);
         self.fit_view();
+    }
+
+    /// Native reroutes of the shown graph (set after [`Self::set_graph`]).
+    pub fn set_reroutes(&self, r: Vec<crate::workflow::Reroute>) {
+        self.state.borrow_mut().reroutes = r;
+        self.area.queue_draw();
+    }
+
+    pub fn reroutes(&self) -> Vec<crate::workflow::Reroute> {
+        self.state.borrow().reroutes.clone()
+    }
+
+    fn edit_routes(&self, f: impl FnOnce(&mut State)) {
+        f(&mut self.state.borrow_mut());
+        self.area.queue_draw();
+        if let Some(cb) = self.on_change.borrow().as_ref() {
+            cb();
+        }
+    }
+
+    /// Context menu: "Delete Reroute".
+    pub fn remove_reroute(&self, id: i64) {
+        self.edit_routes(|s| s.remove_reroute(id));
+    }
+
+    /// Context menu: "Add Reroute" on a wire segment ([`Hit::Wire`]).
+    pub fn add_reroute(&self, li: usize, before: Option<i64>, pos: (f64, f64)) {
+        self.edit_routes(|s| {
+            s.split_wire(li, before, pos);
+        });
+    }
+
+    /// Context menu: "Delete Link".
+    pub fn remove_link(&self, li: usize) {
+        self.edit_routes(|s| {
+            if li < s.links.len() {
+                s.links.remove(li);
+            }
+        });
     }
 
     /// Copy of the current scene (nodes carry live positions).
@@ -1076,7 +1211,7 @@ impl Canvas {
             return;
         };
         s.links.retain(|l| !(l.to == ti && l.to_slot == to_slot));
-        s.links.push(Link { from: fi, from_slot, to: ti, to_slot });
+        s.links.push(Link { from: fi, from_slot, to: ti, to_slot, parent: None });
         drop(s);
         self.area.queue_draw();
     }
@@ -1251,6 +1386,7 @@ impl Canvas {
                                     ty,
                                     to: c,
                                     changed: true,
+                                    parent: None,
                                 }));
                                 drop(s);
                                 area.queue_draw();
@@ -1265,6 +1401,7 @@ impl Canvas {
                             ty,
                             to: c,
                             changed: false,
+                            parent: None,
                         }));
                         drop(s);
                         area.queue_draw();
@@ -1282,6 +1419,7 @@ impl Canvas {
                             ty,
                             to: c,
                             changed: true,
+                            parent: l.parent,
                         }));
                         drop(s);
                         area.queue_draw();
@@ -1290,13 +1428,45 @@ impl Canvas {
                     // An empty input starts a wire looking for an output; a widget row's dot
                     // is one of those, so pulling it turns the parameter into a link.
                     let ty = s.nodes[idx].inputs[si].ty.clone();
-                    s.drag = Some(Drag::Link(LinkDrag { node: idx, slot: si, out: false, ty, to: c, changed: false }));
+                    s.drag = Some(Drag::Link(LinkDrag { node: idx, slot: si, out: false, ty, to: c, changed: false, parent: None }));
                     drop(s);
                     area.queue_draw();
                     return;
                 }
                 let hs = grip(s.view.zoom);
                 let hit = s.order.iter().rposition(|&i| s.nodes[i].contains(c));
+                if hit.is_none() {
+                    let alt = g
+                        .current_event()
+                        .map(|e| e.modifier_state().contains(gdk::ModifierType::ALT_MASK))
+                        .unwrap_or(false);
+                    if let Some(id) = s.hit_reroute(c) {
+                        let start = s.reroutes.iter().find(|r| r.id == id).map_or(c, |r| r.pos);
+                        // Shift: a new wire leaving the reroute (from the output feeding it).
+                        let src = s.links.iter().find(|l| crate::workflow::reroute_chain(&s.reroutes, l.parent).contains(&id)).copied();
+                        s.drag = Some(match src.filter(|_| shift) {
+                            Some(l) => {
+                                let ty = s.nodes[l.from].outputs[l.from_slot].ty.clone();
+                                Drag::Link(LinkDrag { node: l.from, slot: l.from_slot, out: true, ty, to: c, changed: false, parent: Some(id) })
+                            }
+                            None => Drag::Reroute { id, grab: (c.0 - start.0, c.1 - start.1), start, created: false },
+                        });
+                        drop(s);
+                        area.queue_draw();
+                        return;
+                    }
+                    // Alt + drag on a wire: drop a reroute there and drag it (litegraph).
+                    if alt {
+                        if let Some((li, before)) = s.hit_wire(c, 6.0 / s.view.zoom) {
+                            if let Some(id) = s.split_wire(li, before, c) {
+                                s.drag = Some(Drag::Reroute { id, grab: (0.0, 0.0), start: c, created: true });
+                                drop(s);
+                                area.queue_draw();
+                                return;
+                            }
+                        }
+                    }
+                }
                 // Group corner grip (litegraph `isInResize`): only when no node covers it.
                 let gcorner = if hit.is_some() { None } else {
                     s.groups.iter().rposition(|g| {
@@ -1442,6 +1612,13 @@ impl Canvas {
                     return;
                 }
                 match &mut st.drag {
+                    Some(Drag::Reroute { id, grab, .. }) => {
+                        let c = view.to_canvas((sx + dx, sy + dy));
+                        let (id, grab) = (*id, *grab);
+                        if let Some(r) = st.reroutes.iter_mut().find(|r| r.id == id) {
+                            r.pos = (c.0 - grab.0, c.1 - grab.1);
+                        }
+                    }
                     Some(Drag::Nodes { idx, grab, start }) => {
                         let c = view.to_canvas((sx + dx, sy + dy));
                         let base = start.iter().find(|(i, _)| i == idx).map(|(_, p)| *p).unwrap_or(st.nodes[*idx].pos);
@@ -1547,6 +1724,9 @@ impl Canvas {
                         changed = start.iter().any(|(i, p)| s.nodes[*i].pos != *p);
                     }
                     Some(Drag::Resize { idx, start, .. }) => changed = s.nodes[idx].size != start,
+                    Some(Drag::Reroute { id, start, created, .. }) => {
+                        changed = created || s.reroutes.iter().any(|r| r.id == id && r.pos != start)
+                    }
                     Some(Drag::GroupResize { idx, start, .. }) => changed = s.groups[idx].rect != start,
                     Some(Drag::Group { idx, start, nodes, .. }) => {
                         // Snap the group's origin; its nodes ride along by the same offset.
@@ -1652,9 +1832,11 @@ impl Canvas {
                         None => Hit::Node(id),
                     }
                 }
-                None => match s.group_at(c) {
-                    Some(g) => Hit::Group(g),
-                    None => Hit::Empty,
+                None => match (s.hit_reroute(c), s.hit_wire(c, 6.0 / s.view.zoom), s.group_at(c)) {
+                    (Some(r), ..) => Hit::Reroute(r),
+                    (_, Some((li, before)), _) => Hit::Wire(li, before, c),
+                    (.., Some(g)) => Hit::Group(g),
+                    _ => Hit::Empty,
                 },
             };
             drop(s);
@@ -1743,6 +1925,41 @@ fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64
     cr.arc(x + r, y + h - r, r, PI / 2.0, PI);
     cr.arc(x + r, y + r, r, PI, 1.5 * PI);
     cr.close_path();
+}
+
+/// Hit radius of a reroute dot (litegraph `Reroute.radius`).
+const REROUTE_R: f64 = 10.0;
+
+/// The polyline `link_path` draws (bezier sampled), for hit-testing wires.
+fn wire_points(mode: i32, (ox, oy): (f64, f64), (ix, iy): (f64, f64)) -> Vec<(f64, f64)> {
+    match mode {
+        0 => {
+            let (ax, bx) = (ox + 10.0, ix - 10.0);
+            let mid = (ax + bx) * 0.5;
+            vec![(ox, oy), (ax, oy), (mid, oy), (mid, iy), (bx, iy), (ix, iy)]
+        }
+        1 => vec![(ox, oy), (ox + 15.0, oy), (ix - 15.0, iy), (ix, iy)],
+        _ => {
+            let cd = f64::max(30.0, (ix - ox).hypot(iy - oy) * 0.25);
+            let (p1, p2) = ((ox + cd, oy), (ix - cd, iy));
+            (0..=24)
+                .map(|k| {
+                    let t = k as f64 / 24.0;
+                    let u = 1.0 - t;
+                    let (a, b, c, d) = (u * u * u, 3.0 * u * u * t, 3.0 * u * t * t, t * t * t);
+                    (a * ox + b * p1.0 + c * p2.0 + d * ix, a * oy + b * p1.1 + c * p2.1 + d * iy)
+                })
+                .collect()
+        }
+    }
+}
+
+/// Distance from `p` to segment `a`–`b`.
+fn seg_dist(p: (f64, f64), a: (f64, f64), b: (f64, f64)) -> f64 {
+    let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+    let len = dx * dx + dy * dy;
+    let t = if len == 0.0 { 0.0 } else { (((p.0 - a.0) * dx + (p.1 - a.1) * dy) / len).clamp(0.0, 1.0) };
+    (p.0 - a.0 - t * dx).hypot(p.1 - a.1 - t * dy)
 }
 
 /// A link path in the mode `Comfy.LinkRenderMode` selects, mirroring litegraph's
@@ -1848,17 +2065,27 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
     if s.link_mode >= 0 {
         // Links under nodes, batched by socket type so each colour is a single stroke.
         let mut by_color: Vec<(u32, Vec<((f64, f64), (f64, f64))>)> = Vec::new();
+        // Native reroute dots a wire passes, with that wire's colour.
+        let mut dots: Vec<((f64, f64), u32)> = Vec::new();
         for l in &s.links {
-            let (Some(a), Some(b)) = (s.nodes.get(l.from), s.nodes.get(l.to)) else { continue };
-            let (o, i) = (a.slot_pos(true, l.from_slot), b.slot_pos(false, l.to_slot));
-            let half = (o.0 - i.0).abs() / 2.0;
-            if !visible(o.0.min(i.0) - half, o.1.min(i.1) - 30.0, (o.0 - i.0).abs() + 2.0 * half, (o.1 - i.1).abs() + 30.0) {
-                continue;
-            }
+            let Some(a) = s.nodes.get(l.from) else { continue };
+            let Some((pts, ids)) = s.wire(l) else { continue };
             let c = type_color(a.outputs.get(l.from_slot).map(|s| s.ty.as_str()).unwrap_or_default());
-            match by_color.iter_mut().find(|(k, _)| *k == c) {
-                Some((_, v)) => v.push((o, i)),
-                None => by_color.push((c, vec![(o, i)])),
+            for (k, _) in ids.iter().enumerate() {
+                if !dots.iter().any(|d| d.0 == pts[k + 1]) {
+                    dots.push((pts[k + 1], c));
+                }
+            }
+            for w in pts.windows(2) {
+                let (o, i) = (w[0], w[1]);
+                let half = (o.0 - i.0).abs() / 2.0;
+                if !visible(o.0.min(i.0) - half, o.1.min(i.1) - 30.0, (o.0 - i.0).abs() + 2.0 * half, (o.1 - i.1).abs() + 30.0) {
+                    continue;
+                }
+                match by_color.iter_mut().find(|(k, _)| *k == c) {
+                    Some((_, v)) => v.push((o, i)),
+                    None => by_color.push((c, vec![(o, i)])),
+                }
             }
         }
         // Dark casing under the coloured wires keeps them readable where they cross.
@@ -1876,6 +2103,14 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             for &(o, i) in wires {
                 link_path(cr, s.link_mode, o, i);
             }
+            cr.stroke().ok();
+        }
+        for &((x, y), c) in &dots {
+            cr.arc(x, y, REROUTE_R * 0.8, 0.0, std::f64::consts::TAU);
+            rgb(cr, c);
+            cr.fill_preserve().ok();
+            rgba(cr, 0x000000, 0.6);
+            cr.set_line_width(1.5);
             cr.stroke().ok();
         }
 
@@ -2203,7 +2438,11 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         if let Some(n) = s.nodes.get(d.node) {
             rgb(cr, 0xaaffaa);
             cr.set_line_width(3.0);
-            link_path(cr, s.link_mode, n.slot_pos(d.out, d.slot), d.to);
+            let from = match d.parent.filter(|_| d.out).and_then(|p| s.reroutes.iter().find(|r| r.id == p)) {
+                Some(r) => r.pos,
+                None => n.slot_pos(d.out, d.slot),
+            };
+            link_path(cr, s.link_mode, from, d.to);
             cr.stroke().ok();
         }
     }
@@ -2424,6 +2663,33 @@ fn mini_pan(s: &mut State, p: (f64, f64), w: f64, h: f64) {
 mod tests {
     use super::*;
 
+    /// litegraph createReroute/removeReroute: splitting a wire inserts into the chain at the
+    /// clicked segment; removing re-parents what hung off it; the wire hit test sees it.
+    #[test]
+    fn reroute_split_and_remove() {
+        let mut s = State::default();
+        let mk = |id: &str, x: f64, out: bool| {
+            let mut n = Node { id: id.to_owned(), pos: (x, 0.0), size: (100.0, 60.0), ..Default::default() };
+            let slot = Slot { label: "x".to_owned(), ty: "INT".to_owned(), ..Default::default() };
+            if out { n.outputs.push(slot) } else { n.inputs.push(slot) }
+            n.relayout();
+            n
+        };
+        s.nodes = vec![mk("a", 0.0, true), mk("b", 600.0, false)];
+        s.order = vec![0, 1];
+        s.links = vec![Link { from: 0, from_slot: 0, to: 1, to_slot: 0, parent: None }];
+        let r1 = s.split_wire(0, None, (300.0, 0.0)).expect("r1");
+        assert_eq!(s.links[0].parent, Some(r1));
+        // Clicking the segment ending at r1 puts r2 between the origin and r1.
+        let r2 = s.split_wire(0, Some(r1), (200.0, 0.0)).expect("r2");
+        assert_eq!(crate::workflow::reroute_chain(&s.reroutes, s.links[0].parent), vec![r1, r2]);
+        assert_eq!(s.hit_reroute((201.0, 1.0)), Some(r2));
+        s.remove_reroute(r1);
+        assert_eq!(s.links[0].parent, Some(r2));
+        s.remove_reroute(r2);
+        assert_eq!(s.links[0].parent, None);
+    }
+
     #[test]
     fn wildcard_sockets_accept_anything() {
         assert!(compatible("*", "IMAGE"));
@@ -2462,9 +2728,9 @@ mod tests {
         let p = s.nodes[0].slot_pos(false, 0);
         assert_eq!(s.hit_slot(p, 9.0), Some((0, false, 0)), "the dot must be grabbable");
 
-        let mut d = LinkDrag { node: 0, slot: 0, out: false, ty: "STRING".to_owned(), to: s.nodes[1].slot_pos(true, 0), changed: false };
+        let mut d = LinkDrag { node: 0, slot: 0, out: false, ty: "STRING".to_owned(), to: s.nodes[1].slot_pos(true, 0), changed: false, parent: None };
         s.finish_link(&mut d, 9.0);
-        assert_eq!(s.links, vec![Link { from: 1, from_slot: 0, to: 0, to_slot: 0 }]);
+        assert_eq!(s.links, vec![Link { from: 1, from_slot: 0, to: 0, to_slot: 0, parent: None }]);
         assert!(d.changed);
     }
 

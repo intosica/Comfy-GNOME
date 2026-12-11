@@ -625,6 +625,7 @@ fn keybindings(d: &Rc<Dlg>) {
                 ("Ctrl+M", "Mute selected nodes"),
                 ("Ctrl+G", "Group selected nodes"),
                 ("Shift+Click", "Add to selection"),
+                ("Alt+Drag on a wire", "Add a reroute (drag a reroute to move it, Shift+Drag to branch a new wire)"),
             ],
         ),
         (

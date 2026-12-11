@@ -55,7 +55,7 @@ impl Workflow {
         for n in &moved {
             b = [b[0].min(n.pos.0), b[1].min(n.pos.1), b[2].max(n.pos.0 + n.size.0), b[3].max(n.pos.1 + n.size.1)];
         }
-        let mut def = Graph { nodes: moved, links: inner.into_iter().map(|l| (l.id, l)).collect(), groups: Vec::new() };
+        let mut def = Graph { nodes: moved, links: inner.into_iter().map(|l| (l.id, l)).collect(), groups: Vec::new(), reroutes: Vec::new() };
         let mut next = def.links.keys().max().copied().unwrap_or(0) + 1;
         // Group crossing wires by their source output: one boundary slot each.
         let group = |ls: &[Link]| {
@@ -97,7 +97,7 @@ impl Workflow {
             for l in &links {
                 let id = next;
                 next += 1;
-                def.links.insert(id, Link { id, origin_id: SUBGRAPH_INPUT_ID.into(), origin_slot: k, target_id: l.target_id.clone(), target_slot: l.target_slot, ty: l.ty.clone() });
+                def.links.insert(id, Link { id, origin_id: SUBGRAPH_INPUT_ID.into(), origin_slot: k, target_id: l.target_id.clone(), target_slot: l.target_slot, ty: l.ty.clone(), parent: None });
                 if let Some(i) = def.nodes.iter_mut().find(|n| n.id == l.target_id).and_then(|n| n.inputs.get_mut(l.target_slot)) {
                     i.link = Some(id);
                 }
@@ -110,7 +110,7 @@ impl Workflow {
                 o.links.retain(|x| !links.iter().any(|l| l.id == *x));
                 o.links.push(id);
             }
-            g.links.insert(id, Link { id, origin_id: oid, origin_slot: oslot, target_id: inst_id.clone(), target_slot: k, ty: first.ty.clone() });
+            g.links.insert(id, Link { id, origin_id: oid, origin_slot: oslot, target_id: inst_id.clone(), target_slot: k, ty: first.ty.clone(), parent: None });
             inst.inputs.push(Input { name: name.clone(), ty: first.ty.clone(), link: Some(id), widget: None, label: None });
             sg_inputs.push(SubgraphIo { name, ty: first.ty.clone(), link_ids: lids });
         }
@@ -121,7 +121,7 @@ impl Workflow {
             let name = unique_name(&sg_outputs, &base);
             let id = next;
             next += 1;
-            def.links.insert(id, Link { id, origin_id: oid.clone(), origin_slot: oslot, target_id: SUBGRAPH_OUTPUT_ID.into(), target_slot: k, ty: ty.clone() });
+            def.links.insert(id, Link { id, origin_id: oid.clone(), origin_slot: oslot, target_id: SUBGRAPH_OUTPUT_ID.into(), target_slot: k, ty: ty.clone(), parent: None });
             if let Some(o) = def.nodes.iter_mut().find(|n| n.id == oid).and_then(|n| n.outputs.get_mut(oslot)) {
                 o.links.retain(|x| !links.iter().any(|l| l.id == *x));
                 o.links.push(id);
@@ -133,7 +133,7 @@ impl Workflow {
                 if let Some(i) = g.nodes.iter_mut().find(|n| n.id == l.target_id).and_then(|n| n.inputs.get_mut(l.target_slot)) {
                     i.link = Some(id);
                 }
-                g.links.insert(id, Link { id, origin_id: inst_id.clone(), origin_slot: k, target_id: l.target_id.clone(), target_slot: l.target_slot, ty: ty.clone() });
+                g.links.insert(id, Link { id, origin_id: inst_id.clone(), origin_slot: k, target_id: l.target_id.clone(), target_slot: l.target_slot, ty: ty.clone(), parent: None });
                 outs.push(id);
             }
             inst.outputs.push(Output { name: name.clone(), ty: ty.clone(), links: outs });
@@ -229,7 +229,7 @@ impl Workflow {
         let mut connect = |g: &mut Graph, from: &str, fs: usize, to: &str, ts: usize, ty: &str| {
             let id = next_link;
             next_link += 1;
-            g.links.insert(id, Link { id, origin_id: from.into(), origin_slot: fs, target_id: to.into(), target_slot: ts, ty: ty.into() });
+            g.links.insert(id, Link { id, origin_id: from.into(), origin_slot: fs, target_id: to.into(), target_slot: ts, ty: ty.into(), parent: None });
             if let Some(o) = g.nodes.iter_mut().find(|n| n.id == from).and_then(|n| n.outputs.get_mut(fs)) {
                 o.links.push(id);
             }

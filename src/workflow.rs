@@ -78,6 +78,19 @@ pub struct Link {
     pub target_id: String,
     pub target_slot: usize,
     pub ty: String,
+    /// Native reroute nearest the target (litegraph `parentId`); the chain runs
+    /// origin → … → reroute.parent → reroute → target.
+    pub parent: Option<i64>,
+}
+
+/// litegraph native reroute (link midpoint), stored in `extra.reroutes` (root) or
+/// `reroutes` (subgraph definitions). `raw` keeps extras such as `floating`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Reroute {
+    pub id: i64,
+    pub parent: Option<i64>,
+    pub pos: (f64, f64),
+    pub raw: Value,
 }
 
 #[derive(Debug, Clone)]
@@ -93,6 +106,7 @@ pub struct Graph {
     pub nodes: Vec<Node>,
     pub links: HashMap<i64, Link>,
     pub groups: Vec<Group>,
+    pub reroutes: Vec<Reroute>,
 }
 
 impl Node {
@@ -136,6 +150,12 @@ impl Node {
 }
 
 impl Graph {
+    /// Reroute ids a link with `parent` passes through, nearest the target first. Stops at
+    /// unknown ids and cycles (hand-edited files).
+    pub fn chain(&self, parent: Option<i64>) -> Vec<i64> {
+        reroute_chain(&self.reroutes, parent)
+    }
+
     pub fn node(&self, id: &str) -> Option<&Node> {
         self.nodes.iter().find(|n| n.id == id)
     }
@@ -295,7 +315,7 @@ impl Workflow {
         let at = def.inputs.len();
         def.graph.links.insert(
             id,
-            Link { id, origin_id: SUBGRAPH_INPUT_ID.into(), origin_slot: at, target_id: node.into(), target_slot: slot, ty: ty.clone() },
+            Link { id, origin_id: SUBGRAPH_INPUT_ID.into(), origin_slot: at, target_id: node.into(), target_slot: slot, ty: ty.clone(), parent: None },
         );
         inner.inputs[slot].link = Some(id);
         def.inputs.push(SubgraphIo { name: name.clone(), ty: ty.clone(), link_ids: vec![id] });
@@ -522,19 +542,74 @@ fn write_graph(s: &mut Value, g: &Graph, object_links: bool) {
     let idv = |id: &str| id.parse::<i64>().map_or_else(|_| Value::from(id), Value::from);
     let mut links: Vec<&Link> = g.links.values().collect();
     links.sort_by_key(|l| l.id);
+    // Reroutes: only those on a live chain (or saved floating) are written; each lists
+    // the links passing through it, as litegraph does.
+    let mut through: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut parent_of: HashMap<i64, i64> = HashMap::new();
+    for l in &links {
+        let chain = g.chain(l.parent);
+        if let Some(&p) = chain.first() {
+            parent_of.insert(l.id, p);
+        }
+        for r in chain {
+            through.entry(r).or_default().push(l.id);
+        }
+    }
+    let reroutes: Vec<Value> = g
+        .reroutes
+        .iter()
+        .filter(|r| through.contains_key(&r.id) || r.raw.get("floating").is_some())
+        .map(|r| {
+            let mut v = if r.raw.is_object() { r.raw.clone() } else { serde_json::json!({}) };
+            v["id"] = Value::from(r.id);
+            match r.parent.filter(|p| g.reroutes.iter().any(|x| x.id == *p)) {
+                Some(p) => v["parentId"] = Value::from(p),
+                None => {
+                    v.as_object_mut().map(|o| o.remove("parentId"));
+                }
+            }
+            v["pos"] = serde_json::json!([r.pos.0, r.pos.1]);
+            let mut ids = through.get(&r.id).cloned().unwrap_or_default();
+            ids.sort_unstable();
+            ids.dedup();
+            v["linkIds"] = Value::from(ids);
+            v
+        })
+        .collect();
     s["links"] = Value::Array(
         links
             .iter()
             .map(|l| {
                 if object_links {
-                    serde_json::json!({"id": l.id, "origin_id": idv(&l.origin_id), "origin_slot": l.origin_slot,
-                                       "target_id": idv(&l.target_id), "target_slot": l.target_slot, "type": l.ty})
+                    let mut v = serde_json::json!({"id": l.id, "origin_id": idv(&l.origin_id), "origin_slot": l.origin_slot,
+                                       "target_id": idv(&l.target_id), "target_slot": l.target_slot, "type": l.ty});
+                    if let Some(p) = parent_of.get(&l.id) {
+                        v["parentId"] = Value::from(*p);
+                    }
+                    v
                 } else {
                     serde_json::json!([l.id, idv(&l.origin_id), l.origin_slot, idv(&l.target_id), l.target_slot, l.ty])
                 }
             })
             .collect(),
     );
+    if object_links {
+        if !reroutes.is_empty() {
+            s["reroutes"] = Value::Array(reroutes);
+        } else if let Some(o) = s.as_object_mut() {
+            o.remove("reroutes");
+        }
+    } else if !reroutes.is_empty() {
+        let ext: Vec<Value> = links.iter().filter_map(|l| Some(serde_json::json!({"id": l.id, "parentId": parent_of.get(&l.id)?}))).collect();
+        if !s["extra"].is_object() {
+            s["extra"] = serde_json::json!({});
+        }
+        s["extra"]["reroutes"] = Value::Array(reroutes);
+        s["extra"]["linkExtensions"] = Value::Array(ext);
+    } else if let Some(o) = s.get_mut("extra").and_then(Value::as_object_mut) {
+        o.remove("reroutes");
+        o.remove("linkExtensions");
+    }
 }
 
 /// The structure extension hooks see (`{nodes, links}`, workflow JSON shape): ids,
@@ -642,6 +717,20 @@ fn fresh_node_json(n: &Node) -> Value {
     })
 }
 
+/// See [`Graph::chain`].
+pub fn reroute_chain(reroutes: &[Reroute], mut parent: Option<i64>) -> Vec<i64> {
+    let mut out = Vec::new();
+    while let Some(id) = parent {
+        let Some(r) = reroutes.iter().find(|r| r.id == id) else { break };
+        if out.contains(&id) {
+            break;
+        }
+        out.push(id);
+        parent = r.parent;
+    }
+    out
+}
+
 fn str_of(v: &Value) -> String {
     match v {
         Value::String(s) => s.clone(),
@@ -708,7 +797,23 @@ fn parse_graph(v: &Value) -> Option<Graph> {
             })
         })
         .collect();
-    Some(Graph { nodes, links, groups })
+    let mut links: HashMap<i64, Link> = links;
+    // Root graphs (0.4 tuples) keep link parents in `extra.linkExtensions`.
+    for e in v["extra"]["linkExtensions"].as_array().into_iter().flatten() {
+        if let (Some(id), Some(p)) = (e["id"].as_i64(), e["parentId"].as_i64()) {
+            if let Some(l) = links.get_mut(&id) {
+                l.parent = Some(p);
+            }
+        }
+    }
+    let list = v.get("reroutes").filter(|r| r.is_array()).unwrap_or(&v["extra"]["reroutes"]);
+    let reroutes = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| Some(Reroute { id: r["id"].as_i64()?, parent: r["parentId"].as_i64(), pos: pair(&r["pos"])?, raw: r.clone() }))
+        .collect();
+    Some(Graph { nodes, links, groups, reroutes })
 }
 
 fn parse_node(n: &Value) -> Option<Node> {
@@ -764,6 +869,7 @@ fn parse_link(l: &Value) -> Option<Link> {
             target_id: id_of(a.get(3)?)?,
             target_slot: a.get(4)?.as_u64()? as usize,
             ty: a.get(5).map(str_of).unwrap_or_default(),
+            parent: None,
         });
     }
     Some(Link {
@@ -773,6 +879,7 @@ fn parse_link(l: &Value) -> Option<Link> {
         target_id: id_of(&l["target_id"])?,
         target_slot: l["target_slot"].as_u64()? as usize,
         ty: str_of(&l["type"]),
+        parent: l["parentId"].as_i64(),
     })
 }
 
@@ -940,5 +1047,36 @@ mod tests {
         let host = &wf.root.nodes[0];
         assert_eq!(host.inputs[0].widget.as_deref(), Some("b"));
         assert_eq!(host.widgets_values, serde_json::json!([3]));
+    }
+
+    /// Native reroutes: root `extra.reroutes` + `linkExtensions`, subgraph `reroutes` + link
+    /// `parentId`; unused ones are dropped, chains survive a reload.
+    #[test]
+    fn reroutes_round_trip() {
+        let src = r##"{"version":0.4,"nodes":[
+            {"id":1,"type":"A","pos":[0,0],"size":[100,50],"inputs":[],"outputs":[{"name":"o","type":"INT","links":[9]}]},
+            {"id":2,"type":"B","pos":[400,0],"size":[100,50],"inputs":[{"name":"i","type":"INT","link":9}],"outputs":[]}],
+            "links":[[9,1,0,2,0,"INT"]],
+            "extra":{"reroutes":[{"id":1,"pos":[150,10],"linkIds":[9]},{"id":2,"parentId":1,"pos":[300,10],"linkIds":[9]},
+                {"id":3,"pos":[0,500],"linkIds":[]}],"linkExtensions":[{"id":9,"parentId":2}]},
+            "definitions":{"subgraphs":[{"id":"sg","name":"S","inputNode":{"bounding":[0,0,10,10]},
+            "outputNode":{"bounding":[0,20,10,10]},"inputs":[],"outputs":[],
+            "nodes":[{"id":5,"type":"A","pos":[0,0],"size":[100,50],"inputs":[],"outputs":[{"name":"o","type":"INT","links":[4]}]},
+                {"id":6,"type":"B","pos":[300,0],"size":[100,50],"inputs":[{"name":"i","type":"INT","link":4}],"outputs":[]}],
+            "links":[{"id":4,"origin_id":5,"origin_slot":0,"target_id":6,"target_slot":0,"type":"INT","parentId":7}],
+            "reroutes":[{"id":7,"pos":[200,5],"linkIds":[4]}]}]}}"##;
+        let wf = Workflow::from_str(src).expect("parse");
+        assert_eq!(wf.root.links[&9].parent, Some(2));
+        assert_eq!(wf.root.chain(Some(2)), vec![2, 1]);
+        let out = wf.to_json();
+        let rr = out["extra"]["reroutes"].as_array().expect("reroutes");
+        assert_eq!(rr.len(), 2, "unused reroute 3 dropped: {out}");
+        assert_eq!(out["extra"]["linkExtensions"], serde_json::json!([{"id":9,"parentId":2}]));
+        let back = Workflow::from_json(out).expect("reparse");
+        assert_eq!(back.root.chain(back.root.links[&9].parent), vec![2, 1]);
+        assert_eq!(back.subgraphs["sg"].graph.links[&4].parent, Some(7));
+        let sub = &back.to_json()["definitions"]["subgraphs"][0];
+        assert_eq!(sub["reroutes"][0]["linkIds"], serde_json::json!([4]));
+        assert_eq!(sub["links"][0]["parentId"], 7);
     }
 }

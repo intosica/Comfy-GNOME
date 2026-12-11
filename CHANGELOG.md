@@ -6,6 +6,14 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.15] — 2026-12-11
+
+### Added
+- Native reroutes (the dots the web UI puts on a wire): drawn on wires in the main graph and in subgraphs, saved in the web UI's own format. Alt+drag on a wire adds one, drag moves it, Shift+drag from it branches a new wire, right-click a dot → Delete Reroute, right-click a wire → Add Reroute / Delete Link.
+
+### Changed
+- Queue image viewer: Up / Down (arrows, keys, scroll wheel) also moves the highlight in the queue sidebar.
+
 ## [0.2.0-beta.14] — 2026-12-11
 
 ### Added

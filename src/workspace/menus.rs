@@ -80,7 +80,7 @@ fn wire(g: &mut workflow::Graph, from: &str, fs: usize, to: &str, ts: usize) {
     if let Some(old) = g.node(to).and_then(|n| n.inputs.get(ts)).and_then(|i| i.link) {
         unwire(g, old);
     }
-    g.links.insert(id, workflow::Link { id, origin_id: from.into(), origin_slot: fs, target_id: to.into(), target_slot: ts, ty });
+    g.links.insert(id, workflow::Link { id, origin_id: from.into(), origin_slot: fs, target_id: to.into(), target_slot: ts, ty, parent: None });
     if let Some(o) = g.nodes.iter_mut().find(|n| n.id == from).and_then(|n| n.outputs.get_mut(fs)) {
         o.links.push(id);
     }
@@ -838,6 +838,11 @@ impl Workspace {
             }
             canvas::Hit::Node(id) => self.node_entries(doc, &id, &ids),
             canvas::Hit::Group(gi) => self.canvas_entries(doc, x, y, &ids, Some(gi)),
+            canvas::Hit::Reroute(id) => vec![item("Delete Reroute", self.act(doc, move |_, d| { let c = d.borrow().canvas.clone(); c.remove_reroute(id) }))],
+            canvas::Hit::Wire(li, before, pos) => vec![
+                item("Add Reroute", self.act(doc, move |_, d| { let c = d.borrow().canvas.clone(); c.add_reroute(li, before, pos) })),
+                item("Delete Link", self.act(doc, move |_, d| { let c = d.borrow().canvas.clone(); c.remove_link(li) })),
+            ],
             canvas::Hit::Empty => self.canvas_entries(doc, x, y, &ids, None),
         };
         self.show_menu(&area, x, y, entries);

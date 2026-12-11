@@ -1046,7 +1046,7 @@ pub fn scene(
         .filter_map(|l| {
             let a = *index.get(l.origin_id.as_str())?;
             let b = *index.get(l.target_id.as_str())?;
-            Some(Link { from: a, from_slot: l.origin_slot, to: b, to_slot: target_slot(graph, l) })
+            Some(Link { from: a, from_slot: l.origin_slot, to: b, to_slot: target_slot(graph, l), parent: l.parent })
         })
         .collect();
 
@@ -1192,6 +1192,7 @@ pub fn sync(graph: &mut Graph, nodes: &[Node], links: &[Link], groups: &[Group])
                 target_id: to.id.clone(),
                 target_slot: l.to_slot,
                 ty,
+                parent: l.parent,
             },
         );
     }
@@ -1474,7 +1475,7 @@ mod tests {
             Node { id: "2".into(), pos: (300.0, 0.0), ..Default::default() },
         ];
         nodes[1].pos = (400.0, 50.0);
-        let mut links = vec![Link { from: 0, from_slot: 0, to: 1, to_slot: 0 }];
+        let mut links = vec![Link { from: 0, from_slot: 0, to: 1, to_slot: 0, parent: None }];
         sync(&mut w.root, &nodes, &links, &[]);
         assert_eq!(w.root.nodes[1].pos, (400.0, 50.0));
         assert_eq!(w.root.links.len(), 1);
@@ -1530,7 +1531,7 @@ mod tests {
         assert_eq!((lora.inputs[2].label.as_str(), lora.inputs[3].label.as_str()), ("lora_1", "lora_2"));
         // The row's dot hangs on the row itself, so a wire lands exactly where the widget is.
         assert!(lora.widgets.iter().any(|w| w.key == "lora:3" && w.input == Some(3)));
-        links.push(Link { from, from_slot: 0, to, to_slot: 3 });
+        links.push(Link { from, from_slot: 0, to, to_slot: 3, parent: None });
         sync(&mut w.root, &nodes, &links, &groups);
         let m = w.root.nodes.iter().find(|n| n.id == "1").unwrap();
         assert_eq!(m.inputs.len(), 4, "the wire needs a real input, or the prompt would drop it");
@@ -1708,7 +1709,7 @@ mod tests {
         let (nodes, mut links, groups) = scene(&w, &w.subgraphs["sg-uuid"].graph, w.subgraphs.get("sg-uuid"), &reg);
         let out = nodes.iter().position(|n| n.io == Some(true)).unwrap();
         let b = nodes.iter().position(|n| n.id == "2").unwrap();
-        links.push(canvas::Link { from: b, from_slot: 0, to: out, to_slot: 0 });
+        links.push(canvas::Link { from: b, from_slot: 0, to: out, to_slot: 0, parent: None });
         sync(&mut w.subgraphs.get_mut("sg-uuid").unwrap().graph, &nodes, &links, &groups);
         grow_outputs(&mut w, "sg-uuid");
         sync_io(w.subgraphs.get_mut("sg-uuid").unwrap());
