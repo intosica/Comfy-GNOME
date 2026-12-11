@@ -116,6 +116,12 @@ pub struct HistoryEntry {
 }
 
 impl HistoryEntry {
+    /// The file a queue row shows: the last saved file (outputs are in execution order),
+    /// else the last one at all — so a preview's temp image never wins over the saved result.
+    pub fn cover(&self) -> Option<usize> {
+        self.images.iter().rposition(|i| i.kind != "temp").or(self.images.len().checked_sub(1))
+    }
+
     /// Wall time the prompt ran for, in seconds (the number the web UI shows under each row).
     pub fn duration(&self) -> Option<f64> {
         Some((self.finished? - self.started?) as f64 / 1000.0).filter(|s| *s >= 0.0)
@@ -706,6 +712,16 @@ mod tests {
         assert_eq!(e.images[0].filename, "ComfyUI_temp_ssrkp_00001_.png");
         assert_eq!(e.images[0].query(), "filename=ComfyUI_temp_ssrkp_00001_.png&subfolder=&type=temp");
         assert!((e.duration().unwrap() - 104.685).abs() < 1e-6);
+        assert_eq!(e.cover(), Some(0)); // only a temp file: show it
+    }
+
+    #[test]
+    fn cover_is_last_saved_file() {
+        let img = |f: &str, k: &str| OutputImage { filename: f.into(), subfolder: String::new(), kind: k.into() };
+        let mut e = HistoryEntry { prompt_id: "x".into(), number: None, images: vec![], started: None, finished: None };
+        assert_eq!(e.cover(), None);
+        e.images = vec![img("t1.png", "temp"), img("a.png", "output"), img("b.png", "output"), img("t2.png", "temp")];
+        assert_eq!(e.cover(), Some(2));
     }
 
     #[test]

@@ -147,7 +147,8 @@ fn side_css() {
          .cg-side-themed .cg-side, .cg-side-themed .cg-side headerbar,
          .cg-side-themed .cg-side scrolledwindow, .cg-side-themed .cg-side viewport,
          .cg-side-themed .cg-side list, .cg-side-themed .cg-side list > row
-         {{ background-color: @cg_side_bg; color: @cg_side_fg; }}"
+         {{ background-color: @cg_side_bg; color: @cg_side_fg; }}
+         .cg-side-themed .cg-side list > row:selected {{ background-color: alpha(@accent_bg_color, 0.35); }}"
     );
     CSS_SIDE.with(|c| {
         let mut c = c.borrow_mut();

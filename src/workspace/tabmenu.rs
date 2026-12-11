@@ -113,8 +113,20 @@ impl Workspace {
     pub(super) fn open_dropped_at(&self, f: &gio::File, pos: (f64, f64)) {
         let Some(path) = f.path() else { return self.open_dropped_url(&f.uri(), pos) };
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "dropped".into());
+        // Over Load Image / Load Video & co.: the file becomes that node's input, whatever it is.
+        if let Some((doc, id, idx)) = self.upload_target(pos) {
+            let me = self.clone();
+            glib::spawn_future_local(async move {
+                let p = path.clone();
+                match gio::spawn_blocking(move || std::fs::read(&p)).await {
+                    Ok(Ok(bytes)) => me.load_into_node(&doc, id, idx, name, bytes),
+                    _ => me.append_log(&format!("[drop] cannot read {}", path.display())),
+                }
+            });
+            return;
+        }
         if matches!(path.extension().and_then(|e| e.to_str()).map(str::to_lowercase).as_deref(), Some("mp4" | "webm" | "mkv" | "mov" | "webp" | "gif")) {
-            return self.open_media_workflow(&path, &name);
+            return self.open_media_workflow(&path, &name, pos);
         }
         // Read off the main loop: a huge file or a stalled mount must not freeze the window.
         let me = self.clone();
@@ -130,6 +142,10 @@ impl Workspace {
     fn open_dropped_bytes(&self, name: &str, bytes: Vec<u8>, pos: (f64, f64)) {
         if crate::pngmeta::is_png(&bytes) {
             // Same rule as a queue/MTB picture: metadata → that workflow, else a Load Image node.
+            return self.open_image_bytes(name, bytes, pos);
+        }
+        // Not JSON (JPEG, BMP, TIFF, ...): a picture → Load Image node.
+        if bytes.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
             return self.open_image_bytes(name, bytes, pos);
         }
         let text = String::from_utf8_lossy(&bytes).into_owned();
@@ -180,6 +196,13 @@ impl Workspace {
             return true;
         }
         match v.get::<String>() {
+            // A uri list that arrived as text (some X11 file managers): treat as files.
+            Ok(s) if s.trim_start().starts_with("file://") => {
+                for l in s.lines().map(str::trim).filter(|l| l.starts_with("file://")) {
+                    self.open_dropped_at(&gio::File::for_uri(l), pos);
+                }
+                true
+            }
             Ok(s) if s.trim_start().starts_with("http") => {
                 for l in s.lines().filter(|l| !l.starts_with('#')) {
                     self.open_dropped_url(l, pos);
@@ -205,9 +228,9 @@ impl Workspace {
     }
 
     /// Video/animation dropped: use its embedded `workflow`, else rebuild one from the API `prompt`.
-    fn open_media_workflow(&self, path: &std::path::Path, name: &str) {
-        let (stem, path) = (stem_of(name), path.to_owned());
-        let me = self.clone();
+    fn open_media_workflow(&self, path: &std::path::Path, name: &str, pos: (f64, f64)) {
+        let (stem, path, name) = (stem_of(name), path.to_owned(), name.to_owned());
+        let (me, path2) = (self.clone(), path.clone());
         glib::spawn_future_local(async move {
             let Ok((wf, api)) = gio::spawn_blocking(move || crate::pngmeta::video_meta(&path)).await else { return };
             let json = match (wf, api) {
@@ -217,9 +240,18 @@ impl Workspace {
             };
             match json.and_then(workflow::Workflow::from_json) {
                 Ok(wf) => me.open_temp(&stem, wf),
+                // A plain webp/gif is still a picture: Load Image, like a JPEG.
+                Err(_) if api::media_kind(&name) == api::Kind::Anim => me.open_dropped_bytes_at(&path2, name, pos),
                 Err(e) => me.append_log(&format!("[drop] {stem}: {e}")),
             }
         });
+    }
+
+    fn open_dropped_bytes_at(&self, path: &std::path::Path, name: String, pos: (f64, f64)) {
+        match std::fs::read(path) {
+            Ok(bytes) => self.open_image_bytes(&name, bytes, pos),
+            Err(e) => self.append_log(&format!("[drop] {name}: {e}")),
+        }
     }
 
     /// Open `wf` in an unsaved, never-persisted tab.

@@ -6,6 +6,15 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.13] — 2026-12-11
+
+### Added
+- Image viewer opened from the queue: ▲ ▼ buttons, the Up / Down keys and the scroll wheel move to the previous / next queue run; Left / Right still step through one run's pictures (the "1/N").
+- Queue: Ctrl / Shift multi-select, video runs show their first frame as thumbnail.
+
+### Fixed
+- Dragging images from the file manager onto Load Image (and Load Video / Audio, other upload nodes) works for JPEG, WebP, GIF and other non-PNG files, and for drops arriving as `file://` text.
+
 ## [0.2.0-beta.12] — 2026-12-10
 
 ### Changed

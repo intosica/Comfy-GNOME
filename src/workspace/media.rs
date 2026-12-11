@@ -599,8 +599,9 @@ impl Media {
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         let is_dir = path.is_dir();
         let av = !is_dir && is_av(path);
+        let video = av && api::media_kind(&name) == api::Kind::Video;
         let mut thumb_widget: Option<gtk::Image> = None;
-        if is_dir || av {
+        if is_dir || (av && !video) {
             let ov = gtk::Overlay::new();
             ov.set_child(Some(&gtk::Box::new(gtk::Orientation::Vertical, 0)));
             let icon = gtk::Image::builder().icon_name(if !av { "cg-folder-symbolic" } else if api::media_kind(&name) == api::Kind::Video { "video-x-generic-symbolic" } else { "audio-x-generic-symbolic" }).pixel_size(px / 2).halign(gtk::Align::Center).valign(gtk::Align::Center).css_classes(["dim-label"]).build();
@@ -620,7 +621,8 @@ impl Media {
                 let key = path.to_path_buf();
                 let (pic2, p2, cache, g) = (pic.clone(), key.clone(), self.cache.clone(), self.gen.clone());
                 glib::spawn_future_local(async move {
-                    let bytes = gio::spawn_blocking(move || std::fs::read(&p2)).await.ok().and_then(|r| r.ok());
+                    // Videos show their first frame (ffmpeg); stills are read as they are.
+                    let bytes = gio::spawn_blocking(move || if video { super::video_frame_file(&p2) } else { std::fs::read(&p2).ok() }).await.ok().flatten();
                     if g.get() != gen {
                         return;
                     }
@@ -632,7 +634,15 @@ impl Media {
                     }
                 });
             }
-            holder.append(&pic);
+            if video {
+                // A play badge tells clips from stills.
+                let ov = gtk::Overlay::builder().child(&pic).build();
+                let badge = gtk::Image::builder().icon_name("cg-media-playback-start-symbolic").pixel_size(16).halign(gtk::Align::Start).valign(gtk::Align::End).margin_start(4).margin_bottom(4).css_classes(["osd", "circular"]).build();
+                ov.add_overlay(&badge);
+                holder.append(&ov);
+            } else {
+                holder.append(&pic);
+            }
         }
         holder.append(&gtk::Label::builder().label(&name).ellipsize(gtk::pango::EllipsizeMode::Middle).max_width_chars(12).lines(1).xalign(0.5).css_classes(["caption"]).build());
 

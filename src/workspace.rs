@@ -30,6 +30,8 @@ pub struct Workspace {
     queue_list: gtk::ListBox,
     /// Serialised last `/queue` + `/history` snapshot — skip rebuilding identical lists.
     queue_key: Rc<RefCell<String>>,
+    /// Queue row a Shift+click range starts from (prompt id of the last plain / Ctrl click).
+    q_anchor: Rc<RefCell<String>>,
     /// Finished runs, oldest first (`GET /history`) — the queue's "Completed" list.
     history: Rc<RefCell<Vec<api::HistoryEntry>>>,
     /// Queue filter: `true` = only finished runs.
@@ -452,7 +454,7 @@ impl Workspace {
             });
         }
         side_stack.add_titled_with_icon(&wf_page, Some("workflows"), "Workflows", "cg-folder-symbolic");
-        let queue_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::None).build();
+        let queue_list = gtk::ListBox::builder().selection_mode(gtk::SelectionMode::Multiple).activate_on_single_click(false).build();
         let q_scroller = gtk::ScrolledWindow::builder()
             .child(&queue_list)
             .vexpand(true)
@@ -950,6 +952,7 @@ impl Workspace {
             back,
             queue_list,
             queue_key: Rc::default(),
+            q_anchor: Rc::default(),
             history: Rc::default(),
             queue_done: Rc::default(),
             q_clear: q_clear.clone(),
@@ -1637,6 +1640,7 @@ impl Workspace {
             return;
         }
         *self.queue_key.borrow_mut() = key;
+        let was_selected: Vec<String> = self.queue_list.selected_rows().iter().map(|r| r.widget_name().to_string()).collect();
         while let Some(row) = self.queue_list.row_at_index(0) {
             self.queue_list.remove(&row);
         }
@@ -1723,6 +1727,13 @@ impl Workspace {
         }
         // Finished runs, newest first, grouped by day like the web UI's history list.
         let mut day = String::new();
+        // Up / Down in the lightbox walk these: every finished run with pictures, list order.
+        let jobs: Rc<Vec<(Vec<(String, String)>, usize)>> = Rc::new(
+            hist.iter().rev().filter(|r| !r.images.is_empty())
+                .map(|r| (r.images.iter().map(|i| (i.filename.clone(), i.query())).collect(), r.cover().unwrap_or(0)))
+                .collect(),
+        );
+        let mut job_at = 0usize;
         for run in hist.iter().rev() {
             let label = match run.finished {
                 Some(ms) => day_label(ms),
@@ -1739,9 +1750,14 @@ impl Workspace {
                     .css_classes(["dim-label", "caption"])
                     .build();
                 self.queue_list.append(&head);
+                if let Some(r) = head.parent().and_downcast::<gtk::ListBoxRow>() {
+                    r.set_selectable(false);
+                    r.set_activatable(false);
+                }
             }
             // Runs without image outputs still list: their workflow can be reopened.
-            let first = run.images.first();
+            let cover = run.cover().unwrap_or(0);
+            let first = run.images.get(cover);
             let dur = match run.duration() {
                 Some(s) => format!("{s:.2}s"),
                 None => "finished".to_string(),
@@ -1773,16 +1789,26 @@ impl Workspace {
                 thumb.set_size_request(44, 44);
             }
             match self.thumbs.borrow().get(&q) {
-                Some(t) => thumb.set_paintable(Some(t)),
+                Some(t) => {
+                    thumb.set_pixel_size(44);
+                    thumb.set_paintable(Some(t));
+                }
                 None if q.is_empty() => {}
                 None => {
                     if let Some(client) = client.clone() {
                         let (me, pic, key) = (self.clone(), thumb.clone(), q.clone());
+                        let video = av == Some(api::Kind::Video);
                         glib::spawn_future_local(async move {
-                            let res = gio::spawn_blocking(move || client.view_query(&key)).await;
+                            // Videos: the first frame, like the canvas's Load Video preview.
+                            let res = gio::spawn_blocking(move || {
+                                let b = client.view_query(&key)?;
+                                if video { video_frame(&b).ok_or_else(|| "no ffmpeg".to_owned()) } else { Ok(b) }
+                            })
+                            .await;
                             if let Ok(Ok(bytes)) = res {
                                 if let Ok(t) = gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
                                     me.thumbs.borrow_mut().insert(q, t.clone());
+                                    pic.set_pixel_size(44); // a video's icon was smaller
                                     pic.set_paintable(Some(&t));
                                 }
                             }
@@ -1793,12 +1819,60 @@ impl Workspace {
             row.add_prefix(&thumb);
             let items: Vec<(String, String)> =
                 run.images.iter().map(|i| (i.filename.clone(), i.query())).collect();
-            let (me, act, pid) = (self.clone(), items.clone(), run.prompt_id.clone());
-            row.connect_activated(move |_| {
-                if act.is_empty() { me.open_job_workflow(&pid) } else { me.show_lightbox(&act, 0) }
+            let job = job_at;
+            job_at += usize::from(!items.is_empty());
+            let (me, act, pid, jobs1) = (self.clone(), items.clone(), run.prompt_id.clone(), jobs.clone());
+            let open: Rc<dyn Fn()> = Rc::new(move || if act.is_empty() { me.open_job_workflow(&pid) } else { me.show_lightbox_jobs(jobs1.clone(), job) });
+            row.set_widget_name(&run.prompt_id);
+            // Enter / double click activate; a plain single click opens too, but Ctrl / Shift
+            // clicks only (multi-)select — GtkListBox does that part itself.
+            let o = open.clone();
+            row.connect_activated(move |_| o());
+            let single = gtk::GestureClick::new();
+            // Shift+click: select every row from the anchor to here (Ctrl+Shift adds the range).
+            // Done here because GtkListBox loses its own anchor whenever the list is rebuilt.
+            {
+                let (me, row2, pid) = (self.clone(), row.clone(), run.prompt_id.clone());
+                single.connect_pressed(move |g, _, x, y| {
+                    let m = g.current_event_state();
+                    if g.widget().is_some_and(|w| on_button(&w, x, y)) {
+                        return;
+                    }
+                    if !m.contains(gtk::gdk::ModifierType::SHIFT_MASK) {
+                        *me.q_anchor.borrow_mut() = pid.clone();
+                        return;
+                    }
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    let list = &me.queue_list;
+                    let anchor = me.q_anchor.borrow().clone();
+                    let (mut a, b) = (None, row2.index());
+                    let mut i = 0;
+                    while let Some(r) = list.row_at_index(i) {
+                        if r.widget_name() == anchor.as_str() {
+                            a = Some(i);
+                        }
+                        i += 1;
+                    }
+                    if !m.contains(gtk::gdk::ModifierType::CONTROL_MASK) {
+                        list.unselect_all();
+                    }
+                    let a = a.unwrap_or(b);
+                    for i in a.min(b)..=a.max(b) {
+                        if let Some(r) = list.row_at_index(i).filter(|r| r.is_selectable()) {
+                            list.select_row(Some(&r));
+                        }
+                    }
+                });
+            }
+            single.connect_released(move |g, n, x, y| {
+                let m = g.current_event_state();
+                if n == 1 && !g.widget().is_some_and(|w| on_button(&w, x, y)) && !m.intersects(gtk::gdk::ModifierType::CONTROL_MASK | gtk::gdk::ModifierType::SHIFT_MASK) {
+                    open();
+                }
             });
+            row.add_controller(single);
             let imgs_all = run.images.clone();
-            let (me2, id2, imgs, pic) = (self.clone(), run.prompt_id.clone(), items.clone(), first.cloned());
+            let (me2, id2, imgs, pic, jobs2) = (self.clone(), run.prompt_id.clone(), items.clone(), first.cloned(), jobs.clone());
             let more = gtk::Button::builder()
                 .icon_name("cg-view-more-symbolic")
                 .valign(gtk::Align::Center)
@@ -1810,9 +1884,9 @@ impl Workspace {
                     move || me3.open_job_workflow(&id3)
                 })];
                 if !imgs.is_empty() {
-                    let (me3, imgs3) = (me2.clone(), imgs.clone());
+                    let (me3, jobs3) = (me2.clone(), jobs2.clone());
                     entries.push(item_i("cg-zoom-in-symbolic", "Open Image at Full Size", true, move || {
-                        me3.show_lightbox(&imgs3, 0)
+                        me3.show_lightbox_jobs(jobs3.clone(), job)
                     }));
                 }
                 if let Some(img) = pic.clone() {
@@ -1824,7 +1898,7 @@ impl Workspace {
                     entries.push(item_i("cg-folder-symbolic", "Open Item Location", true, move || me4.open_item_location(&i4)));
                 }
                 entries.push(menus::Entry::Line);
-                entries.push(me2.delete_run_entry(&id2, &imgs_all));
+                entries.push(me2.delete_runs_entry(vec![(id2.clone(), imgs_all.clone())]));
                 let (w, h) = (b.width() as f64, b.height() as f64);
                 me2.show_menu(b, w, h, entries);
             });
@@ -1840,24 +1914,47 @@ impl Workspace {
                 });
                 row.add_controller(drag);
             }
-            // Right click anywhere on the row: the two picture actions, where the pointer is.
+            // Right click anywhere on the row: the picture actions, where the pointer is. On a
+            // selected row they apply to every selected run (Ctrl / Shift + click to select).
             {
-                let (me3, row2, img, pid, all) = (self.clone(), row.clone(), first.cloned(), run.prompt_id.clone(), run.images.clone());
+                let (me3, row2) = (self.clone(), row.clone());
                 let click = gtk::GestureClick::new();
                 click.set_button(3);
-                click.connect_pressed(move |_, _, x, y| {
+                click.connect_pressed(move |g, _, x, y| {
+                    g.set_state(gtk::EventSequenceState::Claimed);
+                    let list = me3.queue_list.clone();
+                    if !row2.is_selected() {
+                        list.unselect_all();
+                        list.select_row(Some(&row2));
+                    }
+                    let ids: Vec<String> = list.selected_rows().iter().map(|r| r.widget_name().to_string()).collect();
+                    let runs: Vec<api::HistoryEntry> = me3.history.borrow().iter().filter(|h| ids.contains(&h.prompt_id)).cloned().collect();
+                    let pics: Vec<api::OutputImage> = runs.iter().filter_map(|r| r.cover().map(|i| r.images[i].clone())).collect();
                     let mut entries = Vec::new();
-                    if let Some(img) = img.clone() {
-                        let (a, b) = (me3.clone(), img.clone());
-                        let (c2, d2) = (me3.clone(), img);
-                        entries.push(item_i("cg-view-grid-symbolic", "Open in New Workflow", true, move || a.open_image_in_new_workflow(&b)));
-                        entries.push(item_i("cg-folder-symbolic", "Open Item Location", true, move || c2.open_item_location(&d2)));
+                    if !pics.is_empty() {
+                        let (a, b) = (me3.clone(), pics.clone());
+                        let mut dirs: Vec<api::OutputImage> = Vec::new();
+                        for p in &pics {
+                            if !dirs.iter().any(|d| d.subfolder == p.subfolder && d.kind == p.kind) {
+                                dirs.push(p.clone());
+                            }
+                        }
+                        let (c2, d2) = (me3.clone(), dirs);
+                        entries.push(item_i("cg-view-grid-symbolic", if b.len() > 1 { "Open in New Workflows" } else { "Open in New Workflow" }, true, move || {
+                            b.iter().for_each(|i| a.open_image_in_new_workflow(i))
+                        }));
+                        entries.push(item_i("cg-folder-symbolic", "Open Item Location", true, move || d2.iter().for_each(|i| c2.open_item_location(i))));
                         entries.push(menus::Entry::Line);
                     }
-                    entries.push(me3.delete_run_entry(&pid, &all));
+                    entries.push(me3.delete_runs_entry(runs.into_iter().map(|r| (r.prompt_id, r.images)).collect()));
                     me3.show_menu(&row2, x, y, entries);
                 });
                 row.add_controller(click);
+            }
+            if was_selected.contains(&run.prompt_id) {
+                self.queue_list.append(&row);
+                self.queue_list.select_row(Some(&row));
+                continue;
             }
             self.queue_list.append(&row);
         }
@@ -1898,13 +1995,21 @@ impl Workspace {
         });
     }
 
-    /// "Delete from Disk": the finished run's files are removed for good (after a confirmation)
-    /// and the run leaves the queue list. Comfy-GNOME only — the web UI has no such item.
-    fn delete_run_entry(&self, prompt_id: &str, images: &[api::OutputImage]) -> menus::Entry {
-        let (me, id, imgs) = (self.clone(), prompt_id.to_owned(), images.to_vec());
-        menus::danger(if imgs.len() > 1 { "Delete Files from Disk…" } else { "Delete File from Disk…" }, move || {
-            let (me, id, imgs) = (me.clone(), id.clone(), imgs.clone());
-            let body = if imgs.is_empty() { "This run has no files; it is only removed from the list.".to_owned() } else { format!("{} cannot be recovered.", imgs.iter().map(|i| i.filename.as_str()).collect::<Vec<_>>().join(", ")) };
+    /// "Delete from Disk": the finished runs' files are removed for good (after one confirmation)
+    /// and the runs leave the queue list. Comfy-GNOME only — the web UI has no such item.
+    fn delete_runs_entry(&self, runs: Vec<(String, Vec<api::OutputImage>)>) -> menus::Entry {
+        let me = self.clone();
+        let files: Vec<String> = runs.iter().flat_map(|(_, i)| i.iter().map(|i| i.filename.clone())).collect();
+        let label = if runs.len() > 1 { format!("Delete {} Runs from Disk…", runs.len()) } else if files.len() > 1 { "Delete Files from Disk…".into() } else { "Delete File from Disk…".into() };
+        menus::danger(&label, move || {
+            let (me, runs) = (me.clone(), runs.clone());
+            let body = if files.is_empty() {
+                "These runs have no files; they are only removed from the list.".to_owned()
+            } else if files.len() > 6 {
+                format!("{} files ({}, …) cannot be recovered.", files.len(), files[..3].join(", "))
+            } else {
+                format!("{} cannot be recovered.", files.join(", "))
+            };
             let dlg = adw::AlertDialog::builder().heading("Delete permanently?").body(body).close_response("cancel").build();
             dlg.add_response("cancel", "Cancel");
             dlg.add_response("delete", "Delete");
@@ -1912,7 +2017,9 @@ impl Workspace {
             let win = me.root.root().and_downcast::<gtk::Window>();
             dlg.choose(win.as_ref(), gio::Cancellable::NONE, move |r| {
                 if r.as_str() == "delete" {
-                    me.delete_run(&id, &imgs);
+                    for (id, imgs) in &runs {
+                        me.delete_run(id, imgs);
+                    }
                 }
             });
         })
@@ -2122,11 +2229,16 @@ impl Workspace {
     /// floats on a scrim added to the window's overlay; a click anywhere off the picture and its
     /// buttons closes it. The file name sits outside the picture (`ComfyGNOME.PreviewCaption`).
     fn show_lightbox(&self, items: &[(String, String)], start: usize) {
+        self.show_lightbox_jobs(Rc::new(vec![(items.to_vec(), start)]), 0)
+    }
+
+    /// `jobs`: one (pictures, first shown) per queue run. Left / Right step through a run's
+    /// pictures (the "1/N"), Up / Down / the wheel / the ▲ ▼ buttons move to another run.
+    fn show_lightbox_jobs(&self, jobs: Rc<Vec<(Vec<(String, String)>, usize)>>, job_start: usize) {
         let client = self.client.borrow().clone();
         let Some(host) = self.root.ancestor(gtk::Overlay::static_type()).and_downcast::<gtk::Overlay>() else { return };
-        if items.is_empty() {
-            return;
-        }
+        let Some((first, start)) = jobs.get(job_start).filter(|j| !j.0.is_empty()).cloned() else { return };
+        let job = Rc::new(std::cell::Cell::new(job_start));
         static CSS: std::sync::Once = std::sync::Once::new();
         CSS.call_once(|| {
             let css = gtk::CssProvider::new();
@@ -2136,8 +2248,8 @@ impl Workspace {
             }
         });
 
-        let items = Rc::new(items.to_vec());
-        let at = Rc::new(std::cell::Cell::new(start.min(items.len() - 1)));
+        let at = Rc::new(std::cell::Cell::new(start.min(first.len() - 1)));
+        let items = Rc::new(RefCell::new(first));
         let pic = gtk::Picture::builder().content_fit(gtk::ContentFit::Contain).can_shrink(true).hexpand(true).vexpand(true).build();
         let video = gtk::Video::builder().autoplay(true).hexpand(true).vexpand(true).build();
         video.set_loop(true);
@@ -2159,8 +2271,9 @@ impl Workspace {
                 let n = gen.get().wrapping_add(1);
                 gen.set(n);
                 let i = at.get();
-                let (name, query) = items[i].clone();
-                caption.set_text(&format!("{name} - {}/{}", i + 1, items.len()));
+                let (name, query) = items.borrow()[i].clone();
+                let n_items = items.borrow().len();
+                caption.set_text(&format!("{name} - {}/{n_items}", i + 1));
                 let (client, pic, caption, gen) = (client.clone(), pic.clone(), caption.clone(), gen.clone());
                 let (video, stack, cur, tools) = (video.clone(), stack.clone(), cur.clone(), tools.clone());
                 video.set_file(None::<&gio::File>);
@@ -2208,7 +2321,7 @@ impl Workspace {
         let step: Rc<dyn Fn(i32)> = {
             let (items, at, load) = (items.clone(), at.clone(), load.clone());
             Rc::new(move |d: i32| {
-                let n = items.len() as i32;
+                let n = items.borrow().len() as i32;
                 at.set(((at.get() as i32 + d).rem_euclid(n)) as usize);
                 load();
             })
@@ -2233,9 +2346,23 @@ impl Workspace {
         let next = nav("cg-go-next-symbolic", gtk::Align::End, 1, "Next image");
         overlay.add_overlay(&prev);
         overlay.add_overlay(&next);
-        for b in [&prev, &next] {
-            b.set_visible(items.len() > 1);
-        }
+        // ▲ ▼: the previous / next queue run (only when opened from the queue).
+        let vnav = |icon: &str, valign: gtk::Align, tip: &str| {
+            let b = gtk::Button::builder()
+                .icon_name(icon)
+                .halign(gtk::Align::Center)
+                .valign(valign)
+                .margin_top(10)
+                .margin_bottom(10)
+                .tooltip_text(tip)
+                .css_classes(["osd", "circular"])
+                .visible(jobs.len() > 1)
+                .build();
+            overlay.add_overlay(&b);
+            b
+        };
+        let up = vnav("cg-pan-up-symbolic", gtk::Align::Start, "Previous queue item (Up)");
+        let down = vnav("cg-pan-down-symbolic", gtk::Align::End, "Next queue item (Down)");
 
         // Caption outside the picture, above or below per setting.
         let col = gtk::Box::builder().orientation(gtk::Orientation::Vertical).spacing(10).margin_top(24).margin_bottom(24).margin_start(48).margin_end(48).build();
@@ -2277,10 +2404,53 @@ impl Workspace {
             tool("Crop", "Cut a rectangle out of this picture"),
             tool("Paint", "Draw on this picture"),
         );
-        bc.set_sensitive(items.len() > 1);
+        // Another run: its own pictures, from its cover; the 1/N controls follow its count.
+        let step_job: Rc<dyn Fn(i32)> = {
+            let (jobs, job, items, at, load) = (jobs.clone(), job.clone(), items.clone(), at.clone(), load.clone());
+            let (prev, next, bc) = (prev.clone(), next.clone(), bc.clone());
+            let sync = move |n: usize| {
+                prev.set_visible(n > 1);
+                next.set_visible(n > 1);
+                bc.set_sensitive(n > 1);
+            };
+            sync(items.borrow().len());
+            Rc::new(move |d: i32| {
+                let n = jobs.len() as i32;
+                if n < 2 {
+                    return;
+                }
+                let j = (job.get() as i32 + d).rem_euclid(n) as usize;
+                let (list, cover) = jobs[j].clone();
+                if list.is_empty() {
+                    return;
+                }
+                job.set(j);
+                at.set(cover.min(list.len() - 1));
+                sync(list.len());
+                *items.borrow_mut() = list;
+                load();
+            })
+        };
+        for (b, d) in [(&up, -1), (&down, 1)] {
+            let s = step_job.clone();
+            b.connect_clicked(move |_| s(d));
+        }
+        // Scroll wheel: up / down a run, like the arrow keys.
+        let wheel = gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL | gtk::EventControllerScrollFlags::DISCRETE);
+        {
+            let s = step_job.clone();
+            wheel.connect_scroll(move |_, _, dy| {
+                if dy != 0.0 {
+                    s(if dy > 0.0 { 1 } else { -1 });
+                }
+                glib::Propagation::Stop
+            });
+        }
+        scrim.add_controller(wheel);
         {
             let (items, at, cur, client, win) = (items.clone(), at.clone(), cur.clone(), client.clone(), win.clone());
             bc.connect_clicked(move |_| {
+                let items = items.borrow();
                 let (Some(a), n) = (cur.borrow().clone(), items.len()) else { return };
                 let (an, bn) = (items[at.get()].0.clone(), items[(at.get() + 1) % n].0.clone());
                 let q = items[(at.get() + 1) % n].1.clone();
@@ -2308,7 +2478,7 @@ impl Workspace {
             bx.connect_clicked(move |_| {
                 let Some(b) = cur.borrow().clone() else { return };
                 let place = place.clone();
-                if let Err(e) = imgtools::crop(win.as_ref(), &items[at.get()].0, &b, move |n, b| place(n, b)) {
+                if let Err(e) = imgtools::crop(win.as_ref(), &items.borrow()[at.get()].0.clone(), &b, move |n, b| place(n, b)) {
                     me.append_log(&format!("[crop] {e}"));
                 }
             });
@@ -2318,7 +2488,7 @@ impl Workspace {
             bp.connect_clicked(move |_| {
                 let Some(b) = cur.borrow().clone() else { return };
                 let place = place.clone();
-                if let Err(e) = imgtools::paint(win.as_ref(), &items[at.get()].0, &b, move |n, b| place(n, b)) {
+                if let Err(e) = imgtools::paint(win.as_ref(), &items.borrow()[at.get()].0.clone(), &b, move |n, b| place(n, b)) {
                     me.append_log(&format!("[paint] {e}"));
                 }
             });
@@ -2328,6 +2498,10 @@ impl Workspace {
         {
             let (pic, scrim, close, stack, vid) = (pic.clone(), scrim.clone(), close.clone(), stack.clone(), video.clone());
             click.connect_pressed(move |_, _, x, y| {
+                // The ◀ ▶ arrows and the tool buttons sit over the letterbox: never a close click.
+                if on_button(scrim.upcast_ref(), x, y) {
+                    return;
+                }
                 // Inside the drawn picture (Contain letterboxes the widget) = keep open.
                 let video = stack.visible_child_name().as_deref() == Some("video");
                 let (pic, paint) = if video { (stack.visible_child().unwrap(), vid.media_stream().map(|m| m.upcast::<gtk::gdk::Paintable>())) } else { (pic.clone().upcast(), pic.paintable()) };
@@ -2354,8 +2528,16 @@ impl Workspace {
         // Capture: the video's own transport controls get the focus and consume Esc there.
         keys.set_propagation_phase(gtk::PropagationPhase::Capture);
         let on_key: Rc<dyn Fn(gtk::gdk::Key) -> glib::Propagation> = {
-            let (step, close) = (step.clone(), close.clone());
+            let (step, close, step_job) = (step.clone(), close.clone(), step_job.clone());
             Rc::new(move |key| match key {
+                gtk::gdk::Key::Up => {
+                    step_job(-1);
+                    glib::Propagation::Stop
+                }
+                gtk::gdk::Key::Down => {
+                    step_job(1);
+                    glib::Propagation::Stop
+                }
                 gtk::gdk::Key::Left | gtk::gdk::Key::Page_Up => {
                     step(-1);
                     glib::Propagation::Stop
@@ -2568,7 +2750,7 @@ impl Workspace {
             let pos = ((x - off.0) / zoom, (y - off.1) / zoom);
             let ok = v.get::<gtk::gdk::FileList>().is_ok_and(|l| !l.files().is_empty())
                 || v.get::<gtk::gdk::Texture>().is_ok()
-                || v.get::<String>().is_ok_and(|s| s.trim_start().starts_with("http") || parse_image_drag(&s).is_some());
+                || v.get::<String>().is_ok_and(|s| s.trim_start().starts_with("http") || s.trim_start().starts_with("file://") || parse_image_drag(&s).is_some());
             if ok {
                 let (me, v) = (me2.clone(), v.clone());
                 tabmenu::defer(move || me.handle_canvas_drop(&v, pos));
@@ -2799,21 +2981,9 @@ impl Workspace {
     /// as a preloaded native `LoadImage` node at the drop point (what the web UI does).
     pub(super) fn open_image_bytes(&self, name: &str, bytes: Vec<u8>, pos: (f64, f64)) {
         let stem = name.rsplit_once('.').map(|(s, _)| s.to_owned()).unwrap_or_else(|| name.to_owned());
-        // Dropped onto an existing Load Image node → fill that node instead of spawning another.
-        if let Some(doc) = self.active_doc() {
-            let hit = {
-                let d = doc.borrow();
-                d.canvas.node_at(pos).filter(|id| {
-                    let g = match d.path.last().and_then(|p| d.wf.subgraphs.get(p)) {
-                        Some(sg) => &sg.graph,
-                        None => &d.wf.root,
-                    };
-                    g.node(id).is_some_and(|n| n.ty == "LoadImage")
-                })
-            };
-            if let Some(id) = hit {
-                return self.load_into_node(&doc, id, name.to_owned(), bytes);
-            }
+        // Dropped onto Load Image (or any node with an upload widget) → fill that node.
+        if let Some((doc, id, idx)) = self.upload_target(pos) {
+            return self.load_into_node(&doc, id, idx, name.to_owned(), bytes);
         }
         if crate::pngmeta::is_png(&bytes) {
             let text = crate::pngmeta::workflow(&bytes);
@@ -2835,15 +3005,36 @@ impl Workspace {
         self.place_image_at(&doc, name.to_owned(), bytes, pos);
     }
 
-    /// Upload `bytes` and set them as the image of the existing Load Image node `id`.
-    fn load_into_node(&self, doc: &DocRef, id: String, name: String, bytes: Vec<u8>) {
+    /// Node under canvas point `pos` (active tab) with an image/video/audio upload widget:
+    /// (doc, node id, widget index). Load Image, Load Image (as Mask), VHS loaders, ...
+    fn upload_target(&self, pos: (f64, f64)) -> Option<(DocRef, String, usize)> {
+        let doc = self.active_doc()?;
+        let idx = {
+            let d = doc.borrow();
+            let id = d.canvas.node_at(pos)?;
+            let n = graph_ref(&d).node(&id)?;
+            if n.ty == "ImageBBoxLayout" {
+                return None; // its upload also resets the mask: own button
+            }
+            let reg = self.registry.borrow();
+            let slot = prompt::widget_slots(n, reg.get(&n.ty)?).into_iter().find(|s| {
+                s.role == prompt::Role::Value
+                    && ["image_upload", "video_upload", "audio_upload"].iter().any(|k| graph_view::truthy_opt(&s.input, k))
+            })?;
+            (id, slot.idx)
+        };
+        Some((doc, idx.0, idx.1))
+    }
+
+    /// Upload `bytes` and point widget `idx` of the existing node `id` at them.
+    fn load_into_node(&self, doc: &DocRef, id: String, idx: usize, name: String, bytes: Vec<u8>) {
         let Some(client) = self.client.borrow().clone() else { return self.append_log("[image] not connected") };
         let (me, doc) = (self.clone(), doc.clone());
         glib::spawn_future_local(async move {
             match gio::spawn_blocking(move || client.upload_image(&name, &bytes)).await {
                 Ok(Ok(stored)) => {
-                    me.append_log(&format!("[image] uploaded {stored} → Load Image {id}"));
-                    me.on_widget(&doc, &id, "0", Value::from(stored), true);
+                    me.append_log(&format!("[image] uploaded {stored} → node {id}"));
+                    me.on_widget(&doc, &id, &idx.to_string(), Value::from(stored), true);
                 }
                 Ok(Err(e)) => me.append_log(&format!("[image] {e}")),
                 Err(_) => me.append_log("[image] upload worker panicked"),
@@ -4343,16 +4534,37 @@ impl Workspace {
     }
 }
 
+/// Is (x, y) of `w` on a button (or inside one)?
+fn on_button(w: &gtk::Widget, x: f64, y: f64) -> bool {
+    let mut hit = w.pick(x, y, gtk::PickFlags::DEFAULT);
+    while let Some(h) = hit {
+        if h.is::<gtk::Button>() {
+            return true;
+        }
+        if &h == w {
+            return false;
+        }
+        hit = h.parent();
+    }
+    false
+}
+
 /// First frame of a video as PNG via the system `ffmpeg` (None when missing / not decodable).
 fn video_frame(video: &[u8]) -> Option<Vec<u8>> {
     let tmp = std::env::temp_dir().join(format!("cg-frame-{}-{}.bin", std::process::id(), video.len()));
     std::fs::write(&tmp, video).ok()?;
+    let out = video_frame_file(&tmp);
+    std::fs::remove_file(&tmp).ok();
+    out
+}
+
+/// First frame of a video file on disk as PNG (MTB tiles; no copy of the clip).
+pub(super) fn video_frame_file(path: &std::path::Path) -> Option<Vec<u8>> {
     let out = std::process::Command::new("ffmpeg")
         .args(["-v", "error", "-i"])
-        .arg(&tmp)
+        .arg(path)
         .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"])
         .output();
-    std::fs::remove_file(&tmp).ok();
     out.ok().filter(|o| o.status.success() && !o.stdout.is_empty()).map(|o| o.stdout)
 }
 
