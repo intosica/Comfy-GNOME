@@ -19,6 +19,7 @@ type Layout = *mut c_void;
 extern "C" {
     fn pango_cairo_create_layout(cr: *mut c_void) -> Layout;
     fn pango_cairo_show_layout(cr: *mut c_void, l: Layout);
+    fn pango_cairo_update_layout(cr: *mut c_void, l: Layout);
     fn pango_layout_set_text(l: Layout, text: *const c_char, len: c_int);
     fn pango_layout_get_pixel_size(l: Layout, w: *mut c_int, h: *mut c_int);
     fn pango_layout_get_baseline(l: Layout) -> c_int;
@@ -48,18 +49,47 @@ fn layout(cr: &Context, s: &str) -> Layout {
     }
 }
 
+// Shaping text is most of a frame's cost (a long prompt wraps by measuring every growing line),
+// and the same strings come back every frame: keep widths and shaped layouts per (size, text).
+// ponytail: whole cache dropped when it fills up; an LRU if big workflows thrash it.
+const CAP: usize = 4096;
+type Key = (u64, String);
+thread_local! {
+    static WIDTHS: std::cell::RefCell<std::collections::HashMap<Key, f64>> = Default::default();
+    static LAYOUTS: std::cell::RefCell<std::collections::HashMap<Key, Layouts>> = Default::default();
+}
+
+/// Owned PangoLayout pointer, unref'd on drop.
+struct Layouts(Layout);
+impl Drop for Layouts {
+    fn drop(&mut self) {
+        unsafe { g_object_unref(self.0) }
+    }
+}
+
 /// Width in pixels of `s` at the context's font size.
 pub fn width(cr: &Context, s: &str) -> f64 {
     if s.is_empty() {
         return 0.0;
     }
-    unsafe {
+    let key = (size(cr).to_bits(), s.to_owned());
+    if let Some(w) = WIDTHS.with_borrow(|c| c.get(&key).copied()) {
+        return w;
+    }
+    let w = unsafe {
         let l = layout(cr, s);
         let (mut w, mut h) = (0, 0);
         pango_layout_get_pixel_size(l, &mut w, &mut h);
         g_object_unref(l);
         w as f64
-    }
+    };
+    WIDTHS.with_borrow_mut(|c| {
+        if c.len() >= CAP {
+            c.clear();
+        }
+        c.insert(key, w);
+    });
+    w
 }
 
 thread_local!(static FIND: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) });
@@ -89,14 +119,30 @@ pub fn show(cr: &Context, s: &str) {
         }
         cr.set_source(&src).ok();
     });
-    unsafe {
-        let l = layout(cr, s);
+    let key = (size(cr).to_bits(), s.to_owned());
+    LAYOUTS.with_borrow_mut(|c| unsafe {
+        let raw = cr.to_glib_none().0 as *mut c_void;
+        let l = match c.get(&key) {
+            // Re-targets the cached layout at this frame's context; shaping is redone only
+            // if the scale/font options changed (panning keeps it).
+            Some(l) => {
+                pango_cairo_update_layout(raw, l.0);
+                l.0
+            }
+            None => {
+                if c.len() >= CAP {
+                    c.clear();
+                }
+                let l = layout(cr, s);
+                c.insert(key, Layouts(l));
+                l
+            }
+        };
         let base = pango_layout_get_baseline(l) as f64 / 1024.0;
         cr.move_to(x, y - base);
-        pango_cairo_show_layout(cr.to_glib_none().0 as *mut c_void, l);
+        pango_cairo_show_layout(raw, l);
         cr.move_to(x, y);
-        g_object_unref(l);
-    }
+    });
 }
 
 /// Widest of `lines` at font size `px`, without a drawing context (layout code).

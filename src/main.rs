@@ -38,6 +38,21 @@ fn main() -> adw::glib::ExitCode {
     // One UI per session: a second instance would share (and then tear down) the first one's
     // backend, and a backend must never outlive the UI that owns it. The lock is also what the
     // backend guard watches, so it has to be claimed before anything can be launched.
+    // For agents/scripts: relaunch the running UI's backend without closing the UI.
+    // Same as `gapplication action io.github.comfygnome.ComfyGnome restart-backend`.
+    if std::env::args().any(|a| a == "--restart-backend") {
+        use adw::glib::{prelude::ToVariant, Variant};
+        let none = adw::gio::Cancellable::NONE;
+        let args = ("restart-backend", Vec::<Variant>::new(), std::collections::HashMap::<String, Variant>::new()).to_variant();
+        let r = adw::gio::bus_get_sync(adw::gio::BusType::Session, none).and_then(|c| {
+            c.call_sync(Some(APP_ID), "/io/github/comfygnome/ComfyGnome", "org.freedesktop.Application", "ActivateAction", Some(&args), None, adw::gio::DBusCallFlags::NONE, 5000, none)
+        });
+        if let Err(e) = r {
+            eprintln!("comfy-gnome: no running instance ({e})");
+            return adw::glib::ExitCode::FAILURE;
+        }
+        return adw::glib::ExitCode::SUCCESS;
+    }
     if !backend::claim_ui() {
         eprintln!("comfy-gnome: another instance is already running");
         return adw::glib::ExitCode::SUCCESS;
@@ -151,6 +166,13 @@ fn build_window(app: &adw::Application) {
         // a crash in another window): never leave a spawned ComfyUI behind.
         let ws = ws.clone();
         app.connect_shutdown(move |_| ws.stop_backend());
+    }
+
+    {
+        let ws = ws.clone();
+        let act = adw::gio::SimpleAction::new("restart-backend", None);
+        act.connect_activate(move |_, _| ws.reboot_now());
+        app.add_action(&act);
     }
 
     let stack_c = stack.clone();

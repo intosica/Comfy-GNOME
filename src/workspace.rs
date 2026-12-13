@@ -16,6 +16,8 @@ pub struct Workspace {
     title: adw::WindowTitle,
     log: gtk::TextView,
     proc: Rc<RefCell<Option<backend::Backend>>>,
+    /// What `start` was given, so the backend can be relaunched in place.
+    launch: Rc<RefCell<Option<backend::LaunchConfig>>>,
     pub client: Rc<RefCell<Option<api::Client>>>,
     pub registry: Rc<RefCell<registry::Registry>>,
     tabs: adw::TabView,
@@ -110,6 +112,7 @@ mod menus;
 mod media;
 mod panel;
 mod reaper;
+mod report;
 mod session;
 mod settings;
 mod templates;
@@ -148,28 +151,30 @@ struct Doc {
 /// ponytail: full JSON snapshots, cap 50; diff-based history if huge workflows make this slow.
 const UNDO_MAX: usize = 50;
 
-/// Node colours offered by the context menu and the floating toolbox (node body; the title bar
-/// gets the same colour darkened, so a coloured node still reads as a node).
-const NODE_COLORS: [(&str, u32); 8] = [
-    ("#3f789e", 0x3f789e),
-    ("#ff6b6b", 0xff6b6b),
-    ("#59b259", 0x59b259),
-    ("#b39ddb", 0xb39ddb),
-    ("#ffd500", 0xffd500),
-    ("#59d0ff", 0x59d0ff),
-    ("#ff8fb1", 0xff8fb1),
-    ("#ffa931", 0xffa931),
+/// LiteGraph's `node_colors` (name, title `color`, body `bgcolor`, `groupcolor`), exactly as
+/// ComfyUI_frontend 1.60 offers them, written verbatim so the web frontend recognises the choice.
+pub(crate) const NODE_COLORS: [(&str, &str, &str, &str); 9] = [
+    ("Red", "#322", "#533", "#A88"),
+    ("Brown", "#332922", "#593930", "#b06634"),
+    ("Green", "#232", "#353", "#8A8"),
+    ("Blue", "#223", "#335", "#88A"),
+    ("Pale blue", "#2a363b", "#3f5159", "#3f789e"),
+    ("Cyan", "#233", "#355", "#8AA"),
+    ("Purple", "#323", "#535", "#a1309b"),
+    ("Yellow", "#432", "#653", "#b58b2a"),
+    ("Black", "#222", "#000", "#444"),
 ];
+
+/// Menu swatch for a node colour: the body colour lifted like the panel draws it.
+fn node_swatch(bg: &str) -> u32 {
+    let (r, g, b) = panel::lighten(crate::canvas::parse_color(bg).unwrap_or(0), 0.3);
+    let c = |v: f64| (v * 255.0).round() as u32;
+    (c(r) << 16) | (c(g) << 8) | c(b)
+}
 
 /// Single-quote a path for `sh` (`'` becomes `'\''`).
 fn shq(s: &str) -> String {
     format!("'{}'", s.replace('\'', "'\\''"))
-}
-
-/// `c` scaled towards black — the title bar of a coloured node.
-fn shade(c: u32, f: f64) -> u32 {
-    let ch = |s: u32| ((((c >> s) & 0xff) as f64) * f).round() as u32;
-    (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }
 
 /// Workflow JSON without the viewport (panning is not an edit).
@@ -834,9 +839,10 @@ impl Workspace {
             .margin_start(8)
             .margin_top(7)
             .visible(false)
-            .css_classes(["circular", "osd"])
+            .css_classes(["circular"])
             .build();
         toggle.bind_property("active", &corner, "active").bidirectional().sync_create().build();
+        settings::register_corner(&corner);
         pin_overlay.add_overlay(&corner);
         let pinned: Rc<std::cell::Cell<bool>> = Rc::default();
         let gaps = {
@@ -946,6 +952,7 @@ impl Workspace {
             title,
             log,
             proc: Rc::default(),
+            launch: Rc::default(),
             client: Rc::default(),
             registry: Rc::default(),
             tabs,
@@ -1129,6 +1136,8 @@ impl Workspace {
                 })),
             ));
             ws.setup_find();
+            let me2 = ws.clone();
+            canvas::widgets::set_find(Rc::new(move || me2.open_find()));
             keys.add_shortcut(gtk::Shortcut::new(
                 gtk::ShortcutTrigger::parse_string("<Control>comma"),
                 Some(gtk::CallbackAction::new(move |_, _| {
@@ -3569,17 +3578,16 @@ impl Workspace {
         self.edited(doc);
     }
 
-    /// Paint the selected nodes: body in `color`, title bar a darker shade (ComfyUI's pairing,
-    /// which is also what the canvas falls back to when only `bgcolor` is set).
-    fn set_node_color(&self, doc: &DocRef, ids: &[String], color: Option<u32>) {
+    /// Paint the selected nodes with `NODE_COLORS[i]` (None clears), like the web's color picker.
+    fn set_node_color(&self, doc: &DocRef, ids: &[String], color: Option<usize>) {
         {
             let mut d = doc.borrow_mut();
             let g = graph_mut(&mut d);
             for n in g.nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
                 match color {
-                    Some(c) => {
-                        n.bgcolor = Some(format!("#{c:06x}"));
-                        n.color = Some(format!("#{:06x}", shade(c, 0.72)));
+                    Some(i) => {
+                        n.color = Some(NODE_COLORS[i].1.to_owned());
+                        n.bgcolor = Some(NODE_COLORS[i].2.to_owned());
                     }
                     None => {
                         n.bgcolor = None;
@@ -3919,18 +3927,18 @@ impl Workspace {
                 a
             };
             let mut row: Option<gtk::Box> = None;
-            for (i, (_, rgb)) in NODE_COLORS.iter().enumerate() {
+            for (i, (name, _, bg, _)) in NODE_COLORS.iter().enumerate() {
                 if i % 4 == 0 {
                     let r = gtk::Box::new(gtk::Orientation::Horizontal, 2);
                     palette.append(&r);
                     row = Some(r);
                 }
-                let b = gtk::Button::builder().css_classes(["flat"]).tooltip_text(format!("#{rgb:06x}")).build();
-                b.set_child(Some(&dot(*rgb)));
-                let (me, d, pop2, rgb) = (self.clone(), doc.clone(), pop.clone(), *rgb);
+                let b = gtk::Button::builder().css_classes(["flat"]).tooltip_text(*name).build();
+                b.set_child(Some(&dot(node_swatch(bg))));
+                let (me, d, pop2) = (self.clone(), doc.clone(), pop.clone());
                 b.connect_clicked(move |_| {
                     let ids = d.borrow().canvas.selected();
-                    me.set_node_color(&d, &ids, Some(rgb));
+                    me.set_node_color(&d, &ids, Some(i));
                     pop2.popdown();
                 });
                 if let Some(r) = &row {
@@ -4146,17 +4154,39 @@ impl Workspace {
         if let Some(m) = self.media.borrow().clone() {
             m.reload();
         }
-        if let Some(what) = cfg.script.as_ref().or(cfg.comfy_dir.as_ref()) {
-            self.append_log(&format!("$ {} {}", what.display(), cfg.args));
-            let me = self.clone();
-            match backend::spawn(&cfg, move |l| me.append_log(l)) {
-                Ok(p) => *self.proc.borrow_mut() = Some(p),
-                Err(e) => self.append_log(&format!("[launch failed] {e}")),
-            }
-        }
+        *self.launch.borrow_mut() = Some(cfg.clone());
+        self.spawn_backend(&cfg);
         self.append_log(&format!("Connecting to {} …", cfg.base_url()));
         self.title.set_subtitle(&format!("Connecting to {}…", cfg.base_url()));
         self.poll_backend(cfg, 0);
+    }
+
+    fn spawn_backend(&self, cfg: &backend::LaunchConfig) -> bool {
+        let Some(what) = cfg.script.as_ref().or(cfg.comfy_dir.as_ref()) else { return false };
+        self.append_log(&format!("$ {} {}", what.display(), cfg.args));
+        let me = self.clone();
+        match backend::spawn(cfg, move |l| me.append_log(l)) {
+            Ok(p) => *self.proc.borrow_mut() = Some(p),
+            Err(e) => self.append_log(&format!("[launch failed] {e}")),
+        }
+        true
+    }
+
+    /// Relaunch the backend we started, keeping the UI (tabs, unsaved edits) open. The ws thread
+    /// reconnects by itself and reloads node definitions; only a never-connected UI needs polling.
+    /// Returns false when this UI launched nothing (attached to a foreign backend).
+    pub fn restart_backend(&self) -> bool {
+        let Some(cfg) = self.launch.borrow().clone() else { return false };
+        if cfg.script.is_none() && cfg.comfy_dir.is_none() {
+            return false;
+        }
+        self.append_log("[backend] restarting…");
+        self.stop_backend();
+        self.spawn_backend(&cfg);
+        if self.client.borrow().is_none() {
+            self.poll_backend(cfg, 0);
+        }
+        true
     }
 
     /// Probe until the backend answers (a freshly launched ComfyUI takes a while).
@@ -4349,7 +4379,7 @@ impl Workspace {
             me.set_snap(always, grid);
             // Litegraph's enum: -1 hidden, 0 straight, 1 linear, 2 spline (the default).
             me.set_link_mode(v.get("Comfy.LinkRenderMode").and_then(Value::as_i64).map_or(2, |m| m as i32));
-            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY, settings::SHIFT_IND] {
+            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY, settings::FIND_IN_TEXT, settings::TOGGLE_CIRCLE, settings::SHIFT_IND] {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));

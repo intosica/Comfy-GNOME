@@ -1160,22 +1160,8 @@ fn set_mode(ws: &Workspace, doc: &DocRef, ids: &[String], mode: i64) {
     ws.edited(doc);
 }
 
-/// LiteGraph's `node_colors` (name, title `color`, body `bgcolor`), as 1.60's Settings tab
-/// offers them; written verbatim so the web frontend recognises the choice again.
-const LG_COLORS: [(&str, &str, &str); 9] = [
-    ("Red", "#322", "#533"),
-    ("Brown", "#332922", "#593930"),
-    ("Green", "#232", "#353"),
-    ("Blue", "#223", "#335"),
-    ("Pale blue", "#2a363b", "#3f5159"),
-    ("Cyan", "#233", "#355"),
-    ("Purple", "#323", "#535"),
-    ("Yellow", "#432", "#653"),
-    ("Black", "#222", "#000"),
-];
-
 /// `adjustColor(c, { lightness })`: HSL lightness + `dl`, as the web draws the dots.
-fn lighten(c: u32, dl: f64) -> (f64, f64, f64) {
+pub(super) fn lighten(c: u32, dl: f64) -> (f64, f64, f64) {
     let ch = |sh: u32| ((c >> sh) & 0xff) as f64 / 255.0;
     let (r, g, b) = (ch(16), ch(8), ch(0));
     let (mx, mn) = (r.max(g).max(b), r.min(g).min(b));
@@ -1221,12 +1207,12 @@ fn swatches(ws: &Workspace, doc: &DocRef, ids: &[String], node: &workflow::Node)
     const CELL: f64 = 32.0;
     let area = gtk::DrawingArea::builder().content_height(2 * CELL as i32 + 8).hexpand(true).build();
     area.add_css_class("prop-swatches");
-    // 0 = no colour; 1..=9 = LG_COLORS; None = a colour this palette does not have.
+    // 0 = no colour; 1..=9 = NODE_COLORS; None = a colour this palette does not have.
     let current = match (&node.color, &node.bgcolor) {
         (None, None) => Some(0),
-        (c, bg) => LG_COLORS
+        (c, bg) => NODE_COLORS
             .iter()
-            .position(|(_, lc, lbg)| c.as_deref() == Some(*lc) && bg.as_deref() == Some(*lbg))
+            .position(|(_, lc, lbg, _)| c.as_deref() == Some(*lc) && bg.as_deref() == Some(*lbg))
             .map(|i| i + 1),
     };
     let fg = area.color();
@@ -1239,7 +1225,7 @@ fn swatches(ws: &Workspace, doc: &DocRef, ids: &[String], node: &workflow::Node)
         let cw = w / 5.0;
         for i in 0..10usize {
             let (cx, cy) = ((i % 5) as f64 * cw + cw / 2.0, 4.0 + (i / 5) as f64 * CELL + CELL / 2.0);
-            let bg = if i == 0 { 0x353535 } else { crate::canvas::parse_color(LG_COLORS[i - 1].2).unwrap_or(0) };
+            let bg = if i == 0 { 0x353535 } else { crate::canvas::parse_color(NODE_COLORS[i - 1].2).unwrap_or(0) };
             if current == Some(i) {
                 cr.set_source_rgba(fg.red() as f64, fg.green() as f64, fg.blue() as f64, 0.12);
                 round(cr, cx - CELL / 2.0, cy - CELL / 2.0, CELL, CELL, 7.0);
@@ -1266,12 +1252,12 @@ fn swatches(ws: &Workspace, doc: &DocRef, ids: &[String], node: &workflow::Node)
                 return;
             }
             let i = (row * 5 + col) as usize;
-            let pick = (i > 0).then(|| LG_COLORS[i - 1]);
+            let pick = (i > 0).then(|| NODE_COLORS[i - 1]);
             {
                 let mut d = doc.borrow_mut();
                 for n in graph_mut(&mut d).nodes.iter_mut().filter(|n| ids.contains(&n.id)) {
-                    n.color = pick.map(|(_, c, _)| c.to_owned());
-                    n.bgcolor = pick.map(|(_, _, bg)| bg.to_owned());
+                    n.color = pick.map(|(_, c, _, _)| c.to_owned());
+                    n.bgcolor = pick.map(|(_, _, bg, _)| bg.to_owned());
                 }
             }
             ws.edited(&doc);
@@ -1290,7 +1276,7 @@ fn swatches(ws: &Workspace, doc: &DocRef, ids: &[String], node: &workflow::Node)
             if i >= 10 {
                 return false;
             }
-            tip.set_text(Some(if i == 0 { "No color" } else { LG_COLORS[i - 1].0 }));
+            tip.set_text(Some(if i == 0 { "No color" } else { NODE_COLORS[i - 1].0 }));
             true
         });
     }

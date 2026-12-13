@@ -10,6 +10,7 @@
 //! widget per node would cost layout passes and X11 input-region churn.
 
 mod attention;
+pub mod bench;
 pub mod transform;
 pub mod text;
 pub mod widgets;
@@ -29,6 +30,8 @@ const SLOT_H: f64 = 20.0;
 /// Resize triangle leg, screen px (node and group corners).
 const GRIP: f64 = 16.0;
 const GRID: f64 = 20.0;
+/// Below this zoom nodes are drawn as bare boxes (no title text, sockets, widgets, grip).
+const DETAIL_ZOOM: f64 = 0.4;
 
 /// A node socket: label text plus the socket type (drives colour and link validity).
 #[derive(Default, Clone)]
@@ -37,6 +40,8 @@ pub struct Slot {
     pub ty: String,
     /// Optional input: drawn with a hollow centre like litegraph's HollowCircle.
     pub opt: bool,
+    /// List output (`output_is_list`): drawn as litegraph's 3×3 grid instead of a dot.
+    pub list: bool,
 }
 
 #[derive(Default, Clone)]
@@ -343,8 +348,8 @@ impl State {
     fn scroll_text(&mut self, dy: f64, ctrl: bool) -> bool {
         let c = self.view.to_canvas(self.pointer);
         let Some(&i) = self.order.iter().rev().find(|&&i| self.nodes[i].contains(c)) else { return false };
+        let Some((wi, _)) = self.widget_hit(i, c) else { return false };
         let n = &self.nodes[i];
-        let Some((wi, _)) = n.widget_at(c) else { return false };
         let Some(w) = n.widgets.get(wi).filter(|w| w.multiline()) else { return false };
         if ctrl {
             // Huge smooth-scroll deltas step once per notch, so the size never jumps.
@@ -380,10 +385,25 @@ impl State {
         }
     }
 
+    /// Zoomed in far enough to draw node titles, sockets, widgets and grips. Below it they
+    /// are not painted, so nothing of them may react to the pointer either.
+    fn detail(&self) -> bool {
+        self.view.zoom >= DETAIL_ZOOM
+    }
+
+    /// [`Node::widget_at`], but nothing while widgets are not drawn.
+    fn widget_hit(&self, i: usize, c: (f64, f64)) -> Option<(usize, Zone)> {
+        self.nodes[i].widget_at(c).filter(|_| self.detail())
+    }
+
     /// Topmost socket within `r` canvas units of `p`.
     fn hit_slot(&self, p: (f64, f64), r: f64) -> Option<(usize, bool, usize)> {
         for &i in self.order.iter().rev() {
             let n = &self.nodes[i];
+            // Subgraph in/out brackets keep their dots at any zoom; node sockets vanish.
+            if n.io.is_none() && !self.detail() {
+                continue;
+            }
             for (out, slots) in [(true, &n.outputs), (false, &n.inputs)] {
                 for (si, _) in slots.iter().enumerate() {
                     let (sx, sy) = n.slot_pos(out, si);
@@ -403,6 +423,9 @@ impl State {
     /// Topmost node whose resize triangle (16 screen px legs, inside the bottom corner) holds `p`.
     fn grip_node(&self, p: (f64, f64)) -> Option<usize> {
         let (g, left) = (grip(self.view.zoom), resize_left());
+        if !self.detail() {
+            return None;
+        }
         self.order.iter().rev().copied().find(|&i| {
             let n = &self.nodes[i];
             let cx = if left { n.pos.0 } else { n.pos.0 + n.size.0 };
@@ -1223,7 +1246,9 @@ impl Canvas {
             let s = state.borrow();
             // First: decides which rows the page covers this frame (`implant::covers`).
             crate::implant::layout(a.upcast_ref(), dom_rows(&s, w as f64, h as f64), s.view.offset, s.view.zoom);
+            let t = std::time::Instant::now();
             draw(cr, &s, w as f64, h as f64);
+            bench::add(|p| { p.draw += bench::ms(t); });
         });
     }
 
@@ -1235,7 +1260,7 @@ impl Canvas {
             let mut s = st.borrow_mut();
             s.pointer = (x, y);
             let c = s.view.to_canvas((x, y));
-            let tip = s.order.iter().rev().map(|&i| &s.nodes[i]).find(|n| n.contains(c)).map(|n| match n.widget_at(c) {
+            let tip = s.hit_node(c).map(|i| (i, &s.nodes[i])).map(|(i, n)| match s.widget_hit(i, c) {
                 Some((wi, _)) => n.widgets[wi].tip.clone(),
                 None => match s.errors.iter().find(|e| e.0 == n.id) {
                     Some(e) => format!("⚠ {}", e.1),
@@ -1292,7 +1317,7 @@ impl Canvas {
                 let hit = s.order.iter().rev().map(|&i| &s.nodes[i]).find(|n| n.contains(c));
                 // Title text (right of the collapse / subgraph square, which keeps its
                 // double-click-to-enter): rename in place.
-                if let Some(n) = hit.filter(|n| n.io.is_none() && !n.reroute && c.1 <= n.pos.1 && c.0 > n.pos.0 + TITLE_H) {
+                if let Some(n) = hit.filter(|n| s.detail() && n.io.is_none() && !n.reroute && c.1 <= n.pos.1 && c.0 > n.pos.0 + TITLE_H) {
                     let (a, b) = (s.view.to_screen((n.pos.0, n.pos.1 - TITLE_H)), s.view.to_screen((n.pos.0 + n.size.0, n.pos.1)));
                     let r = [a.0 as i32, a.1 as i32, (b.0 - a.0) as i32, (b.1 - a.1) as i32];
                     let (id, rn) = (n.id.clone(), rn.clone());
@@ -1306,7 +1331,7 @@ impl Canvas {
                     return;
                 }
                 // On a widget row: no activation. On a node: its id. Empty space: "".
-                (hit.map_or(Some(String::new()), |n| n.widget_at(c).is_none().then(|| n.id.clone())), c)
+                (hit.map_or(Some(String::new()), |n| (!s.detail() || n.widget_at(c).is_none()).then(|| n.id.clone())), c)
             };
             if let (Some(id), Some(f)) = (id, cb.borrow().as_ref()) {
                 f(&id, c);
@@ -1488,7 +1513,8 @@ impl Canvas {
                     // corner (one click toggles). It sits above the body, so test it before
                     // the widget/body paths.
                     let n = &s.nodes[s.order[oi]];
-                    let collapse_hit = n.io.is_none()
+                    let collapse_hit = s.detail()
+                        && n.io.is_none()
                         && c.0 >= n.pos.0
                         && c.0 <= n.pos.0 + TITLE_H
                         && c.1 >= n.pos.1 - TITLE_H
@@ -1537,7 +1563,7 @@ impl Canvas {
                     s.order.push(idx); // raise to top
                     let id = s.nodes[idx].id.clone();
                     if !shift {
-                        if let Some((wi, zone)) = s.nodes[idx].widget_at(c).filter(|(wi, _)| !s.widget_disabled(idx, *wi)) {
+                        if let Some((wi, zone)) = s.widget_hit(idx, c).filter(|(wi, _)| !s.widget_disabled(idx, *wi)) {
                             if !s.sel.contains(&id) {
                                 s.sel.clear();
                                 s.sel.insert(id.clone());
@@ -1827,7 +1853,7 @@ impl Canvas {
                         s.sel.insert(id.clone());
                     }
                     // A widget row has its own menu (Power Lora rows, converted parameters…).
-                    match s.nodes[i].widget_at(c) {
+                    match s.widget_hit(i, c) {
                         Some((w, _)) => Hit::Widget(id, w),
                         None => Hit::Node(id),
                     }
@@ -2027,6 +2053,8 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
     let visible = |x: f64, y: f64, w: f64, h: f64| x + w >= vx0 && x <= vx1 && y + h >= vy0 && y <= vy1;
     cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
 
+    let prof = bench::on();
+    let t = std::time::Instant::now();
     // Groups (behind everything).
     for g in &s.groups {
         let [x, y, gw, gh] = g.rect;
@@ -2053,6 +2081,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         cr.move_to(x + 8.0, y + 25.0);
         text::show(cr, &g.title);
     }
+    if prof { bench::add(|p| p.groups += bench::ms(t)); }
     if let Some(g) = s.sel_group.and_then(|i| s.groups.get(i)) {
         let [x, y, gw, gh] = g.rect;
         rgba(cr, 0xffffff, 0.85);
@@ -2061,6 +2090,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         cr.stroke().ok();
     }
 
+    let t = std::time::Instant::now();
     // `Comfy.LinkRenderMode` -1 hides them entirely (litegraph's Hidden).
     if s.link_mode >= 0 {
         // Links under nodes, batched by socket type so each colour is a single stroke.
@@ -2139,10 +2169,17 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         cr.restore().ok();
 
     }
+    if prof { bench::add(|p| p.links += bench::ms(t)); }
 
-    let detail = v.zoom >= 0.4; // skip text when too small to read
+    let detail = s.detail(); // skip text when too small to read
     let connected: HashSet<(usize, usize)> = s.links.iter().map(|l| (l.to, l.to_slot)).collect();
+    let mut mark: Option<(usize, std::time::Instant)> = None;
     for &i in &s.order {
+        if prof {
+            if let Some((j, t)) = mark.replace((i, std::time::Instant::now())) {
+                bench::add(|p| { let ms = bench::ms(t); p.nodes += ms; *p.per_node.entry(s.nodes[j].id.clone()).or_default() += ms; });
+            }
+        }
         let n = &s.nodes[i];
         let (x, y) = n.pos;
         let (nw, nh) = (n.size.0, n.body_h());
@@ -2297,6 +2334,14 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                     rgba(cr, type_color(&slot.ty), 0.6);
                     cr.arc(px, py, 3.2, 0.0, 2.0 * PI);
                     cr.fill().ok();
+                } else if slot.list {
+                    // litegraph NodeSlot GRID: 3×3 cells of 2 px, 3 px apart, scaled to our 5 px dots.
+                    for gx in 0..3 {
+                        for gy in 0..3 {
+                            cr.rectangle(px - 5.0 + f64::from(gx) * 4.0, py - 5.0 + f64::from(gy) * 4.0, 2.6, 2.6);
+                        }
+                    }
+                    cr.fill().ok();
                 } else {
                     cr.arc(px, py, 5.0, 0.0, 2.0 * PI);
                     if slot.opt {
@@ -2419,6 +2464,9 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             cr.stroke().ok();
             cr.set_dash(&[], 0.0);
         }
+    }
+    if let Some((j, t)) = mark {
+        bench::add(|p| { let ms = bench::ms(t); p.nodes += ms; *p.per_node.entry(s.nodes[j].id.clone()).or_default() += ms; });
     }
 
     if let Some(Drag::Band { start, end }) = &s.drag {
@@ -2727,6 +2775,12 @@ mod tests {
 
         let p = s.nodes[0].slot_pos(false, 0);
         assert_eq!(s.hit_slot(p, 9.0), Some((0, false, 0)), "the dot must be grabbable");
+        // Zoomed out past the detail level: the dot and the widget are not drawn, so they are dead.
+        s.view.zoom = DETAIL_ZOOM / 2.0;
+        assert_eq!(s.hit_slot(p, 9.0), None);
+        let r = s.nodes[0].row(0);
+        assert!(s.nodes[0].widget_at((r[0] + 5.0, r[1] + 5.0)).is_some() && s.widget_hit(0, (r[0] + 5.0, r[1] + 5.0)).is_none());
+        s.view.zoom = 1.0;
 
         let mut d = LinkDrag { node: 0, slot: 0, out: false, ty: "STRING".to_owned(), to: s.nodes[1].slot_pos(true, 0), changed: false, parent: None };
         s.finish_link(&mut d, 9.0);

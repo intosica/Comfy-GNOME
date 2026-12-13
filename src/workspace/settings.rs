@@ -361,7 +361,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             text_editor_row(d, &g);
             caption_row(d, &g);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 9] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 10] = [
                 (SLOT_HOVER, "Socket hover", "Input/output dot under the pointer (widget inputs like find1/replace1 too): grow like ComfyUI, glow, outline ring, or nothing", &["Expand", "Glow", "Outline", "Off"], &["expand", "glow", "outline", "off"]),
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
@@ -370,6 +370,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
                 (RESIZE_GRIP, "Resize corner size", "The triangle at a node's bottom corner: shrinks and grows with zoom like ComfyUI, or stays one size on screen", &["Follows zoom", "Static"], &["zoom", "fixed"]),
                 (LORA_ROWS, "LoRA Manager rows", "Lora Loader (LoraManager): the extension's own editor in the node, or our simpler canvas list", &["Extension's editor", "Canvas list"], &["page", "canvas"]),
                 (SIZE_COPY, "Copy / paste node size", "Node menu: Copy Size, then Paste Size on the same kind of node or any node that can be resized to match", &["Show", "Hide"], &["on", "off"]),
+                (FIND_IN_TEXT, "Ctrl+F while editing a prompt", "Opening Find from inside the in-place prompt editor either finishes the edit, or keeps the editor open beside the find bar (Esc there returns to the prompt)", &["Finish editing", "Keep editor open"], &["finish", "keep"]),
                 (SHIFT_IND, "Shift indicator", "Extra cue while Shift is held: a \u{201c}Shift\u{201d} badge at the bottom right, underlined tab titles, or both. Run still turns into Queue Prompt (Front) and unsaved dots hide, like ComfyUI", &["Badge", "Underline tabs", "Both", "Off"], &["badge", "underline", "both", "off"]),
             ];
             for (key, title, sub, opts, vals) in rows {
@@ -388,6 +389,16 @@ fn show(d: &Rc<Dlg>, page: &Page) {
                 .build();
             let dd = d.clone();
             r.connect_active_notify(move |r| commit(&dd, PIN_TOGGLE, Value::Bool(r.is_active())));
+            g.add(&r);
+            let always = d.values.borrow().get(TOGGLE_CIRCLE).and_then(Value::as_str) == Some("always");
+            let r = adw::ComboRow::builder()
+                .title("Pinned toggle background")
+                .subtitle("The circle behind the pinned sidebar toggle")
+                .model(&gtk::StringList::new(&["Only while the sidebar is open", "Always"]))
+                .selected(always as u32)
+                .build();
+            let dd = d.clone();
+            r.connect_selected_notify(move |c| commit(&dd, TOGGLE_CIRCLE, Value::from(if c.selected() == 1 { "always" } else { "active" })));
             g.add(&r);
         }
         Page::Extension => match cat {
@@ -692,6 +703,32 @@ pub const CAPTION: &str = "ComfyGNOME.PreviewCaption";
 /// Server setting: `true` paints the left sidebar in the palette's menu colours.
 pub const PIN_TOGGLE: &str = "ComfyGNOME.PinSidebarToggle";
 pub const SIDE_THEME: &str = "ComfyGNOME.SidebarTheme";
+/// `active`|`always`: when the pinned sidebar toggle shows its circle.
+pub const TOGGLE_CIRCLE: &str = "ComfyGNOME.SidebarToggleCircle";
+thread_local! {
+    static CIRCLE_ALWAYS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static CORNER: std::cell::RefCell<Option<gtk::ToggleButton>> = const { std::cell::RefCell::new(None) };
+}
+/// The pinned corner toggle: its circle follows `TOGGLE_CIRCLE` and the sidebar state.
+pub fn register_corner(b: &gtk::ToggleButton) {
+    CORNER.with(|c| *c.borrow_mut() = Some(b.clone()));
+    b.connect_active_notify(|_| corner_refresh());
+    corner_refresh();
+}
+fn corner_refresh() {
+    CORNER.with(|c| {
+        if let Some(b) = &*c.borrow() {
+            let on = CIRCLE_ALWAYS.with(std::cell::Cell::get) || b.is_active();
+            for (cls, want) in [("osd", on), ("flat", !on)] {
+                if want {
+                    b.add_css_class(cls);
+                } else {
+                    b.remove_css_class(cls);
+                }
+            }
+        }
+    });
+}
 
 /// Link-render button beside the dock toggle: behaviour (`menu`|`toggle`|`hidden`) and
 /// visibility (`always`|`collapsed` = only while the dock is collapsed).
@@ -717,6 +754,8 @@ pub fn batch_step(cur: f64, up: bool) -> f64 {
     }
 }
 /// `indicator`|`underline`|`both`|`off`: what holding Shift shows (see `tabmenu::setup_shift_indicator`).
+/// `finish`|`keep`: Ctrl+F inside the in-place prompt editor finishes the edit or keeps it open.
+pub const FIND_IN_TEXT: &str = "ComfyGNOME.FindInText";
 pub const SHIFT_IND: &str = "ComfyGNOME.ShiftIndicator";
 thread_local!(static SHIFT_MODE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, false)) });
 /// (\u{201c}Shift\u{201d} badge, underlined tab titles)
@@ -762,6 +801,11 @@ pub fn apply_gnome(key: &str, v: &Value) {
         RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),
         SIZE_COPY => SIZE_COPY_ON.with(|c| c.set(s != "off")),
+        FIND_IN_TEXT => crate::canvas::widgets::set_find_keeps_editor(s == "keep"),
+        TOGGLE_CIRCLE => {
+            CIRCLE_ALWAYS.with(|c| c.set(s == "always"));
+            corner_refresh();
+        }
         SHIFT_IND => SHIFT_MODE.with(|c| c.set((matches!(s, "" | "badge" | "indicator" | "both"), matches!(s, "underline" | "both")))),
         _ => return,
     }

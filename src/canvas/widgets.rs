@@ -861,6 +861,25 @@ thread_local! {
     static INLINE_TEXT: Cell<bool> = const { Cell::new(false) };
     /// Finishes the in-place editor that is open, if any (only one at a time).
     static INLINE_OPEN: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    /// The in-place editor's text view while it is open (Esc in the find bar goes back to it).
+    static INLINE_TV: RefCell<Option<gtk::glib::WeakRef<gtk::TextView>>> = const { RefCell::new(None) };
+    /// Opens the workflow find bar (Ctrl+F from inside a prompt editor).
+    static FIND: RefCell<Option<Rc<dyn Fn()>>> = const { RefCell::new(None) };
+    /// `ComfyGNOME.FindInText` = "keep": Ctrl+F leaves the in-place editor open.
+    static FIND_KEEPS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_find(f: Rc<dyn Fn()>) {
+    FIND.with(|c| *c.borrow_mut() = Some(f));
+}
+
+pub fn set_find_keeps_editor(on: bool) {
+    FIND_KEEPS.with(|c| c.set(on));
+}
+
+/// Focus the in-place editor again if one is open (the find bar closing); false if none is.
+pub fn refocus_inline() -> bool {
+    INLINE_TV.with(|t| t.borrow().as_ref().and_then(|w| w.upgrade())).is_some_and(|tv| tv.grab_focus())
 }
 
 pub fn set_inline_text(on: bool) {
@@ -890,8 +909,9 @@ fn prompt_view(text: &str) -> gtk::TextView {
 }
 
 /// Prompt keys: Ctrl+↑/↓ weight the word or selection (web `Comfy.EditAttention`),
-/// Ctrl+Enter runs `done`.
-fn prompt_keys(tv: &gtk::TextView, done: impl Fn() + 'static) {
+/// Ctrl+Enter runs `done`, Ctrl+F opens the find bar — after `done` unless `keep` says the
+/// editor may stay open beside it.
+fn prompt_keys(tv: &gtk::TextView, keep: impl Fn() -> bool + 'static, done: impl Fn() + 'static) {
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let b2 = tv.buffer();
@@ -902,6 +922,14 @@ fn prompt_keys(tv: &gtk::TextView, done: impl Fn() + 'static) {
         }
         match key {
             Key::Return | Key::KP_Enter => done(),
+            Key::f | Key::F => {
+                if !keep() {
+                    done();
+                }
+                if let Some(f) = FIND.with(|c| c.borrow().clone()) {
+                    f();
+                }
+            }
             Key::Up | Key::Down => {
                 let (s, e) = b2.selection_bounds().unwrap_or_else(|| {
                     let i = b2.iter_at_mark(&b2.get_insert());
@@ -1167,7 +1195,8 @@ pub fn edit_text(
         let buf = tv.buffer();
         // Ctrl+Enter closes (= saves; clicking outside or Esc saves too).
         let pw = p.downgrade();
-        prompt_keys(&tv, move || {
+        // The pop-up grabs the pointer and closes on focus loss, so it always closes for Ctrl+F.
+        prompt_keys(&tv, || false, move || {
             if let Some(p) = pw.upgrade() {
                 p.popdown();
             }
@@ -1327,6 +1356,7 @@ pub fn edit_text_inline(area: &gtk::DrawingArea, place: PlaceFn, text: &str, com
                 return;
             }
             INLINE_OPEN.with(|o| o.borrow_mut().take());
+            INLINE_TV.with(|t| t.borrow_mut().take());
             let b = tv.buffer();
             let new = b.text(&b.start_iter(), &b.end_iter(), false).to_string();
             sug.set_visible(false);
@@ -1341,11 +1371,18 @@ pub fn edit_text_inline(area: &gtk::DrawingArea, place: PlaceFn, text: &str, com
         })
     };
     INLINE_OPEN.with(|o| *o.borrow_mut() = Some(finish.clone()));
+    INLINE_TV.with(|t| *t.borrow_mut() = Some(tv.downgrade()));
 
     // Esc / Ctrl+Enter finish; other Ctrl shortcuts the text does not use must not reach the
     // window's canvas shortcuts (Ctrl+B would bypass the node being typed in).
-    let f = finish.clone();
-    prompt_keys(&tv, move || f());
+    // Ctrl+F with "keep": the editor stays open while focus sits in the find bar.
+    let kept = Rc::new(Cell::new(false));
+    let (f, k) = (finish.clone(), kept.clone());
+    prompt_keys(&tv, move || {
+        let keep = FIND_KEEPS.with(Cell::get);
+        k.set(keep);
+        keep
+    }, move || f());
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
     let f = finish.clone();
@@ -1371,11 +1408,13 @@ pub fn edit_text_inline(area: &gtk::DrawingArea, place: PlaceFn, text: &str, com
     let focus = gtk::EventControllerFocus::new();
     let (f, tvw) = (finish.clone(), tv.downgrade());
     focus.connect_leave(move |_| {
-        let (f, tvw) = (f.clone(), tvw.clone());
+        let (f, tvw, kept) = (f.clone(), tvw.clone(), kept.clone());
         gtk::glib::idle_add_local_once(move || {
             let Some(tv) = tvw.upgrade() else { return };
-            let still = tv.root().and_then(|r| r.focus()).is_some_and(|w| w == tv || w.is_ancestor(&tv));
-            if !still {
+            let focus = tv.root().and_then(|r| r.focus());
+            let still = focus.as_ref().is_some_and(|w| *w == tv || w.is_ancestor(&tv));
+            let in_find = kept.get() && focus.is_some_and(|w| std::iter::successors(Some(w), |w| w.parent()).any(|w| w.has_css_class("find-bar")));
+            if !still && !in_find {
                 f();
             }
         });

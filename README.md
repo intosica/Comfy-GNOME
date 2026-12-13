@@ -6,7 +6,7 @@
 
 <p align="center">A native GTK4 / libadwaita frontend for <a href="https://github.com/comfyanonymous/ComfyUI">ComfyUI</a>, written in Rust.</p>
 
-<p align="center"><b>0.2.0-beta.16</b> — beta: fixes and features land fast, saved workflows stay compatible.
+<p align="center"><b>0.2.0-beta.17</b> — beta: fixes and features land fast, saved workflows stay compatible.
 See <a href="CHANGELOG.md">CHANGELOG.md</a>.</p>
 
 <p align="center"><img src="docs/screenshots/graph.png" alt="Comfy-GNOME editing a workflow"></p>
@@ -68,14 +68,51 @@ the backend's `userdata` folder.
   (INPUTS / ADVANCED INPUTS, per-row Rename, Show input, Reset to default), Info (description and Inputs / Outputs
   tables) and Settings (Normal / Bypass / Mute, the ten node colours, Pinned). Subgraph instances get the editor
   instead: visible inputs with an eye each, and the hidden parameters of every inner node behind "Show all".
-- **Find in workflow** — Ctrl+F searches titles, widget values, prompts, notes, groups and subgraphs.
+- **Find in workflow** — Ctrl+F searches titles, widget values, prompts, notes, groups and subgraphs — also while
+  typing in a prompt (Settings → Comfy-GNOME → "Find in text": close the editor or keep it open).
 - **Errors and tooltips** — a failed run outlines the node with a red `!` badge and lists errors in a banner;
   hovering a node or widget shows its description.
 - **Reroutes and minimap** — reroute points on wires and a minimap for big graphs.
 - **Drag and drop** — drop a workflow `.json` or image from your file manager onto the canvas or tab bar
   (PNG metadata opens the embedded workflow). MP4/WebM metadata is not read yet.
+- **List outputs** — outputs that emit a list (`output_is_list`, e.g. easy-use Wildcards) get the frontend's 3×3 grid
+  socket instead of a dot.
 - **Faithful saving** — writes back to `userdata` preserving everything the editor does not model: an untouched
   open → save leaves the file byte-identical.
+- **Optimization reports** — right-click empty canvas → **Comfy Optimization Report** runs the same canvas test as
+  the LC123 web report (standing still, panning, panning zoomed out; per-pack node draw time) on this canvas and
+  adds what the frontend itself costs (memory, CPU). **System & Model Optimization Report** shows LC123's machine
+  test when `ComfyUI_LC123_nodes` is installed. Both save the same CSV layout as the web reports, so they compare
+  side by side.
+
+### Canvas speed vs the ComfyUI web frontend
+
+Same workflow (*MOSS Image – Detail*, 25 nodes, 6 groups; the web run's copy had one extra TIPO node and 28
+links vs 26), same test, both on software rendering
+(web: Thorium `--disable-gpu`, ComfyUI frontend + LC123 report; Comfy-GNOME: Xvfb + llvmpipe). Full CSVs:
+[`docs/reports/web-frontend.csv`](docs/reports/web-frontend.csv), [`docs/reports/comfy-gnome.csv`](docs/reports/comfy-gnome.csv).
+
+| Test | Web: fps | Web: draw/frame | Comfy-GNOME: fps | Comfy-GNOME: draw/frame |
+|---|---|---|---|---|
+| Standing still | 19 | 24.25 ms | 30 | 15.60 ms |
+| Panning at your zoom | 18 | 24.12 ms | 33 | 14.27 ms |
+| Panning zoomed out (whole workflow) | 16 | 26.02 ms | 60 | **0.56 ms** |
+
+| Per frame | Web | Comfy-GNOME |
+|---|---|---|
+| Links | 4.2–5.5 ms | 0.04–0.05 ms |
+| Groups | 0.13–0.15 ms | 0.22–0.28 ms |
+| Pack JavaScript in the frame | easy-use, custom-scripts patch the draw call; 39 blur filters, 35 rAF loops | none — packs never draw a frame |
+
+Zoomed out, Comfy-GNOME stops drawing parameter rows it hides anyway, so the whole workflow costs half a
+millisecond. Node draw time is mostly text layout (the prompt and note nodes); the web zoom level for the first
+two rows is unknown, Comfy-GNOME ran at 41 %. Memory for the whole app (canvas + the WebKit page running 401
+pack extensions) was 1.15 GiB. Run it yourself from the canvas menu to compare on your machine.
+
+Since 0.2.0-beta.17 shaped text is cached between frames: on a 20-node TIPO workflow (same machine, same view)
+canvas draw while panning fell from 15.4 ms to 5.4 ms per frame, the slowest prompt box from 6.5 ms to 1.1 ms. The
+report's "Frame time while panning" row splits each frame into canvas draw and GTK upload/compositing/vsync wait,
+so a frame rate below the display's refresh shows where the rest of the time goes.
 
 <p align="center"><img src="docs/screenshots/queue.png" alt="Queue sidebar with finished runs"></p>
 

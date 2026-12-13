@@ -49,7 +49,7 @@ impl Find {
             .valign(gtk::Align::Start)
             .margin_top(12)
             .margin_end(12)
-            .css_classes(["osd", "toolbar"])
+            .css_classes(["osd", "toolbar", "find-bar"])
             .visible(false)
             .build();
         root.append(&row);
@@ -115,8 +115,10 @@ impl Workspace {
         if let Some(c) = f.canvas.borrow_mut().take() {
             c.set_hits(HashSet::new(), None);
         }
-        if let Some(c) = self.active_canvas() {
-            c.area.grab_focus();
+        if !canvas::widgets::refocus_inline() {
+            if let Some(c) = self.active_canvas() {
+                c.area.grab_focus();
+            }
         }
     }
 

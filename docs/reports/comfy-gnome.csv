@@ -1,0 +1,21 @@
+﻿Section,Column 1,Column 2,Column 3,Column 4,Column 5,Column 6
+Summary,Test,Frames per second,Canvas draw per frame,Nodes,Links,Groups
+Summary,Standing still,30,15.60 ms,15.26 ms,0.04 ms,0.22 ms
+Summary,Panning at your zoom,33,14.27 ms,13.92 ms,0.04 ms,0.22 ms
+Summary,Panning zoomed out (whole workflow),60,0.56 ms,0.17 ms,0.05 ms,0.28 ms
+By pack,Pack,Nodes,Node draw ms/frame,Slowest node types
+By pack,ComfyUI (core),15,9.24,"PrimitiveStringMultiline 3.25 ms, Note 2.79 ms, SkipLayerGuidanceDiT 0.66 ms"
+By pack,comfyui-lora-manager,1,1.31,Lora Loader (LoraManager) 1.31 ms
+By pack,Dydy_Nodes,1,1.08,Dydy_Image_Save 1.08 ms
+By pack,ComfyUI_Comfyroll_CustomNodes,1,0.92,CR Upscale Image 0.92 ms
+By pack,ComfyUI-EreNodes,1,0.83,ErePromptCloud 0.83 ms
+By pack,comfyui-easy-use,1,0.67,easy wildcards 0.67 ms
+By pack,ComfyUI-INT8-Fast,1,0.67,OTUNetLoaderW8A8 0.67 ms
+By pack,RES4LYF,1,0.45,Linear Quadratic Advanced 0.45 ms
+By pack,comfyui-custom-scripts,2,0.42,ShowText|pysssss 0.42 ms
+By pack,Comfyui-Memory_Cleanup,1,0.04,VRAMCleanup 0.04 ms
+Comfy-GNOME,"Frontend memory (whole app, RSS)",1153 MiB
+Comfy-GNOME,CPU while panning,167% of one core
+Comfy-GNOME,Renderer,GTK GLRenderer (Xvfb + llvmpipe: software)
+Comfy-GNOME,Workflow,"25 nodes, 26 links, 6 groups"
+Comfy-GNOME,Not in a frame here,"Canvas-draw patches, DOM-widget clipping and CSS blur (the web report's other columns): node packs' JavaScript runs in a separate WebKit page and never draws a canvas frame."

@@ -1,0 +1,33 @@
+﻿Section,Column 1,Column 2,Column 3,Column 4,Column 5,Column 6,Column 7
+Summary,Test,Frames per second,Canvas draw per frame,Nodes,Links,Groups
+Summary,Standing still,19,24.25 ms,8.53 ms,5.50 ms,0.13 ms
+Summary,Panning at your zoom,18,24.12 ms,8.95 ms,4.25 ms,0.15 ms
+Summary,Panning zoomed out (whole workflow),16,26.02 ms,10.64 ms,4.21 ms,0.14 ms
+"Since the last run (11/9/2026, 10:08:47 PM, a different workflow: AIXG-17-54-08_1 (3))",Test,Canvas draw per frame,Links per frame,Frames per second
+"Since the last run (11/9/2026, 10:08:47 PM, a different workflow: AIXG-17-54-08_1 (3))",Standing still,12.60 → 24.25 (+92%),2.18 → 5.50 (+152%),31.29 → 18.86 (-40%)
+"Since the last run (11/9/2026, 10:08:47 PM, a different workflow: AIXG-17-54-08_1 (3))",Panning at your zoom,12.96 → 24.12 (+86%),2.50 → 4.25 (+70%),30.29 → 17.65 (-42%)
+"Since the last run (11/9/2026, 10:08:47 PM, a different workflow: AIXG-17-54-08_1 (3))",Panning zoomed out (whole workflow),11.15 → 26.02 (+133%),3.04 → 4.21 (+38%),45.46 → 16.49 (-64%)
+ComfyUI settings,✅,ComfyUI,Links take 5.5 ms of every frame (28 links). Hiding links while you pan (Link Render Mode: Hidden) is the only bigger saving.
+ComfyUI settings,✅,ComfyUI,"Raise ""Zoom Node Level of Detail - font size threshold"" to 12 to 14 (Lite Graph > Canvas). Nodes switch to the simple look sooner when you zoom out."
+ComfyUI settings,💡,ComfyUI,"Turn off ""Enable DOM element clipping"" (Lite Graph > Node Widget). 13 DOM widgets are clipped on every frame; ComfyUI's own tooltip says it may reduce performance."
+Sidebar tabs,✅,Sidebar: Input & Outputs (mtb),"Lower ""Number of images to fetch"" from 1000 to about 200 (mtb > Input & Output Sidebar). Every open of the tab loads that many thumbnails."
+Sidebar tabs,💡,Sidebar: Input & Outputs (mtb),"Lower ""Resize width of shown images"" from 512 to 256 (mtb > Input & Output Sidebar). Thumbnails that size are plenty for a sidebar."
+"Required to function (no setting, part of how the pack works)",ℹ️,ComfyUI (core),"its nodes take 4.89 ms of every frame to draw (5ea78524-570d-4f9e-8b3d-66c59c8514fa 1.01 ms, LoraLoaderModelOnly 0.59 ms, SamplerCustom 0.57 ms). This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,comfyui-easy-use,"its nodes take 1.33 ms of every frame to draw (easy promptReplace 0.79 ms, easy wildcards 0.54 ms); patches a canvas draw call (var e,t,i,s,a,n,o,l,r,d,u,A,c,p,h,m,f), so its code runs on every frame; uses blur / backdrop filters (28x), some of the most expensive CSS while panning. This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,z-tipo-extension,"its nodes take 1.06 ms of every frame to draw (TIPOLines 1.06 ms). This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,Dydy_Nodes,"its nodes take 0.91 ms of every frame to draw (Dydy_Image_Save 0.91 ms). This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,ComfyUI_Comfyroll_CustomNodes,"its nodes take 0.82 ms of every frame to draw (CR Upscale Image 0.82 ms). This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,RES4LYF,"its nodes take 0.42 ms of every frame to draw (Linear Quadratic Advanced 0.42 ms). This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,comfyui-custom-scripts,"patches a canvas draw call (drawNode, drawGroups, drawNodeWidgets), so its code runs on every frame. This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+"Required to function (no setting, part of how the pack works)",ℹ️,comfyui-lora-manager,"uses blur / backdrop filters (11x), some of the most expensive CSS while panning. This is how its nodes work, there is no setting for it. Collapse or bypass-group the ones you are not using."
+By pack,Pack,Nodes,Node draw ms/frame,Loop ms/frame,Timers,DOM widgets,Found in its files
+By pack,ComfyUI (core),14,4.89,,,6,
+By pack,comfyui-easy-use,3,1.33,,,1,animation loop (requestAnimationFrame) ×11; patches a canvas draw call ×1; blur / backdrop filter ×28; CSS animation ×13; DOM observer ×1
+By pack,z-tipo-extension,1,1.06,,,2,
+By pack,Dydy_Nodes,1,0.91,,,,
+By pack,ComfyUI_Comfyroll_CustomNodes,1,0.82,,,,
+By pack,RES4LYF,1,0.42,,,,animation loop (requestAnimationFrame) ×1
+By pack,ComfyUI-EreNodes,1,0.38,,,1,
+By pack,comfyui-lora-manager,1,0.36,,,2,timer (setInterval) ×3; animation loop (requestAnimationFrame) ×15; blur / backdrop filter ×11; CSS animation ×18; DOM observer ×2
+By pack,comfyui-custom-scripts,1,0.29,,,1,animation loop (requestAnimationFrame) ×8; patches a canvas draw call ×4; CSS animation ×2; reads canvas pixels (getImageData) ×1; DOM observer ×1
+By pack,Comfyui-Memory_Cleanup,1,0.17,,,,

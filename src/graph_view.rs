@@ -980,6 +980,7 @@ pub fn scene(
                 label: i.widget.clone().filter(|w| *w != i.name).unwrap_or_else(|| i.name.clone()),
                 ty: i.ty.clone(),
                 opt: node_def.is_some_and(|d| d.inputs.iter().any(|x| x.optional && x.name == i.name.as_str())),
+                list: false,
             })
             .collect();
         let base = inputs.len();
@@ -988,7 +989,7 @@ pub fn scene(
         if let Some(d) = node_def {
             for i in d.inputs.iter().filter(|i| i.is_widget()) {
                 if !inputs.iter().any(|s| s.label == i.name) {
-                    inputs.push(Slot { label: i.name.clone(), ty: i.type_name().to_owned(), opt: i.optional });
+                    inputs.push(Slot { label: i.name.clone(), ty: i.type_name().to_owned(), opt: i.optional, list: false });
                 }
             }
         }
@@ -1005,7 +1006,18 @@ pub fn scene(
             pos: n.pos,
             size,
             inputs,
-            outputs: n.outputs.iter().map(|o| Slot { label: o.name.clone(), ty: o.ty.clone(), ..Default::default() }).collect(),
+            // `output_is_list` → litegraph GRID_SHAPE, like the frontend's addOutputs.
+            outputs: n
+                .outputs
+                .iter()
+                .enumerate()
+                .map(|(j, o)| Slot {
+                    label: o.name.clone(),
+                    ty: o.ty.clone(),
+                    list: node_def.is_some_and(|d| d.output_is_list.get(j) == Some(&true)),
+                    ..Default::default()
+                })
+                .collect(),
             widgets,
             images,
             overlay,

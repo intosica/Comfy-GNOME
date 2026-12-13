@@ -74,6 +74,8 @@ pub struct NodeDef {
     pub inputs: Vec<Input>,
     /// (type, name)
     pub outputs: Vec<(String, String)>,
+    /// `output_is_list`: the output emits a list (litegraph GRID_SHAPE socket, "(Iterative)").
+    pub output_is_list: Vec<bool>,
     pub deprecated: bool,
     /// `python_module` of the node's origin ("nodes", "custom_nodes.ComfyUI-X", "blueprint"…).
     pub python_module: String,
@@ -212,6 +214,7 @@ fn parse_node(key: &str, d: &Value) -> Option<NodeDef> {
         description: s("description"),
         inputs,
         outputs,
+        output_is_list: d["output_is_list"].as_array().map(|a| a.iter().map(|b| b.as_bool() == Some(true)).collect()).unwrap_or_default(),
         python_module: s("python_module"),
         search_aliases: d["search_aliases"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(str::to_owned)).collect()).unwrap_or_default(),
         dev_only: d["dev_only"].as_bool().unwrap_or(false),

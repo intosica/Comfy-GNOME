@@ -344,9 +344,10 @@ impl Workspace {
                     Entry::Swatches(
                         NODE_COLORS
                             .iter()
-                            .map(|(_, rgb)| {
-                                let (s, rgb) = (s.clone(), *rgb);
-                                (rgb, Box::new(me.act(&d, move |w, d| w.set_node_color(d, &s, Some(rgb)))) as Box<dyn Fn()>)
+                            .enumerate()
+                            .map(|(i, (_, _, bg, _))| {
+                                let s = s.clone();
+                                (node_swatch(bg), Box::new(me.act(&d, move |w, d| w.set_node_color(d, &s, Some(i)))) as Box<dyn Fn()>)
                             })
                             .collect(),
                     ),
@@ -896,6 +897,11 @@ impl Workspace {
             item("Reboot ComfyUI", self.act(doc, |w, _| w.reboot())),
             Entry::Line,
         ];
+        // Where LC123 puts them in the web frontend: top of the empty-canvas menu.
+        e.insert(0, item("Comfy Optimization Report", self.act(doc, |w, d| w.optimization_report(d))));
+        if self.has_lc123() {
+            e.insert(1, item("System & Model Optimization Report", self.act(doc, |w, _| w.system_report())));
+        }
         {
             let (me, d) = (self.clone(), doc.clone());
             e.push(sub("Add Node", move || me.add_node_entries(&d, pos, String::new())));
@@ -1017,7 +1023,9 @@ impl Workspace {
             vec![Entry::Swatches(
                 NODE_COLORS
                     .iter()
-                    .map(|(hex, rgb)| (*rgb, Box::new(me.act(&d, move |w, d| w.set_group_color(d, gi, hex))) as Box<dyn Fn()>))
+                    .map(|(_, _, _, gc)| {
+                        (crate::canvas::parse_color(gc).unwrap_or(0), Box::new(me.act(&d, move |w, d| w.set_group_color(d, gi, gc))) as Box<dyn Fn()>)
+                    })
                     .collect(),
             )]
         })
@@ -1146,20 +1154,22 @@ impl Workspace {
         dlg.set_response_appearance("reboot", adw::ResponseAppearance::Destructive);
         let me = self.clone();
         dlg.choose(win.as_ref(), gio::Cancellable::NONE, move |r| {
-            if r.as_str() != "reboot" {
-                return;
+            if r.as_str() == "reboot" {
+                me.reboot_now();
             }
-            if me.proc.borrow().is_some() {
-                me.stop_backend();
-                me.start(backend::LaunchConfig::load());
-                return;
-            }
-            let Some(client) = me.client.borrow().clone() else { return };
-            let me2 = me.clone();
-            glib::spawn_future_local(async move {
-                let ok = gio::spawn_blocking(move || client.get("/api/manager/reboot").is_ok() || client.get("/easyuse/reboot").is_ok()).await.unwrap_or(false);
-                me2.append_log(if ok { "[backend] reboot requested" } else { "[backend] reboot needs ComfyUI-Manager or easy-use on the backend" });
-            });
+        });
+    }
+
+    /// No confirmation: also the `app.restart-backend` action (`comfy-gnome --restart-backend`).
+    pub fn reboot_now(&self) {
+        if self.restart_backend() {
+            return;
+        }
+        let Some(client) = self.client.borrow().clone() else { return };
+        let me = self.clone();
+        glib::spawn_future_local(async move {
+            let ok = gio::spawn_blocking(move || client.get("/api/manager/reboot").is_ok() || client.get("/easyuse/reboot").is_ok()).await.unwrap_or(false);
+            me.append_log(if ok { "[backend] reboot requested" } else { "[backend] reboot needs ComfyUI-Manager or easy-use on the backend" });
         });
     }
 

@@ -6,6 +6,22 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.17] — 2026-12-13
+
+### Added
+- Right-click empty canvas → **Comfy Optimization Report**: the LC123 web report's canvas test (standing still, panning, panning zoomed out; per-pack node draw time) run on this canvas, plus frontend memory, CPU, renderer, display rate and a frame-time split (canvas draw vs GTK upload/compositing/vsync). Copy or save as CSV in the web report's layout. **System & Model Optimization Report** shows LC123's machine test when `ComfyUI_LC123_nodes` is installed. README has a side-by-side with the web frontend.
+- List outputs (`output_is_list`) draw as the frontend's 3×3 grid socket instead of a dot.
+- Ctrl+F opens Find while typing in a prompt; Settings → Comfy-GNOME → "Find in text" closes the editor (default) or keeps it open and returns to it.
+- Settings → Sidebar → "Pinned toggle background": the top-left sidebar button shows its circle only while the sidebar is open (default) or always.
+- "Reboot ComfyUI" restarts the backend Comfy-GNOME launched without closing the window (tabs and unsaved edits stay). Scripts and agents: `comfy-gnome --restart-backend` or `gapplication action io.github.comfygnome.ComfyGnome restart-backend`.
+
+### Changed
+- Node and group colours are the ComfyUI frontend's exact values, so colours match between the two frontends.
+- Canvas text is shaped once and reused between frames: canvas draw while panning is about 3× faster on prompt-heavy workflows.
+
+### Fixed
+- Zoomed out (below 40 %), parameter rows that are no longer drawn can't be clicked, dragged, scrolled or hovered.
+
 ## [0.2.0-beta.16] — 2026-12-12
 
 ### Added
