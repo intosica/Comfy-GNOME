@@ -12,6 +12,8 @@ pub fn shift_down() -> bool {
         .is_some_and(|k| k.modifier_state().contains(gtk::gdk::ModifierType::SHIFT_MASK))
 }
 
+thread_local!(static HELD: Cell<bool> = const { Cell::new(false) });
+
 type Done = Option<Rc<dyn Fn(bool)>>;
 
 pub(super) fn stem(file: &str) -> String {
@@ -570,9 +572,81 @@ fn with_ext(name: &str) -> String {
 }
 
 /// Re-derive the tab title from `file` + dirty flag.
+/// While Shift is held the frontend hides the unsaved dot (closing then skips the prompt).
 pub(super) fn retitle(d: &Doc) {
     let name = stem(&d.file);
-    d.page.set_title(&if d.dirty { format!("{name} \u{2022}") } else { name });
+    let dot = d.dirty && !HELD.with(Cell::get);
+    d.page.set_title(&if dot { format!("{name} \u{2022}") } else { name });
+}
+
+impl Workspace {
+    /// Shift held → the frontend's cues (Run turns into "Queue Prompt (Front)", unsaved dots
+    /// drop) plus what `ComfyGNOME.ShiftIndicator` picks: a "Shift" badge at the bottom right
+    /// of the canvas and/or underlined tab titles.
+    pub(super) fn setup_shift_indicator(&self, run: &gtk::Button, bar: &adw::TabBar) {
+        let badge = gtk::Label::builder()
+            .label("Shift")
+            .halign(gtk::Align::End)
+            .valign(gtk::Align::End)
+            .margin_end(12)
+            .margin_bottom(12)
+            .can_target(false)
+            .visible(false)
+            .css_classes(["osd", "cg-shift-badge"])
+            .build();
+        // On the canvas overlay (the tab view's parent), so it rests just above the Log/Preview dock.
+        if let Some(o) = bar.view().and_then(|v| v.parent()).and_downcast::<gtk::Overlay>() {
+            o.add_overlay(&badge);
+        }
+        let (me, run, bar, b) = (self.clone(), run.clone(), bar.clone(), badge.clone());
+        let set = Rc::new(move |held: bool| {
+            if HELD.with(|h| h.replace(held)) == held {
+                return;
+            }
+            let (show_badge, line) = settings::shift_indicator();
+            run.set_icon_name(if held { "cg-lucide-list-start-symbolic" } else { "cg-media-playback-start-symbolic" });
+            run.set_tooltip_text(Some(if held { "Queue Prompt (Front)" } else { "Queue Prompt (Ctrl+Enter)" }));
+            b.set_visible(held && show_badge);
+            if held && line {
+                bar.add_css_class("cg-shift");
+            } else {
+                bar.remove_css_class("cg-shift");
+            }
+            for d in me.docs.borrow().iter() {
+                retitle(&d.borrow());
+            }
+        });
+        // Window-level (capture) so it works whatever has the focus; reset when the window
+        // loses focus, since the Shift release then goes elsewhere.
+        let done = Cell::new(false);
+        self.root.connect_map(move |w| {
+            let Some(win) = w.root().and_downcast::<gtk::Window>() else { return };
+            if done.replace(true) {
+                return;
+            }
+            let keys = gtk::EventControllerKey::new();
+            keys.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let s = set.clone();
+            // Not `modifiers`: on X11 it carries the state from *before* the event, so the
+            // indicator lagged one press behind (on with Shift up, off with it down).
+            let is_shift = |k: gtk::gdk::Key| matches!(k, gtk::gdk::Key::Shift_L | gtk::gdk::Key::Shift_R);
+            keys.connect_key_pressed(move |_, k, _, m| {
+                s(is_shift(k) || m.contains(gtk::gdk::ModifierType::SHIFT_MASK));
+                glib::Propagation::Proceed
+            });
+            let s = set.clone();
+            keys.connect_key_released(move |_, k, _, m| {
+                s(!is_shift(k) && m.contains(gtk::gdk::ModifierType::SHIFT_MASK));
+            });
+            win.add_controller(keys);
+            let s = set.clone();
+            win.connect_is_active_notify(move |w| {
+                if !w.is_active() {
+                    s(false);
+                }
+            });
+        });
+    }
 }
 
 /// The `AdwTab` page under (x, y) of the tab bar.

@@ -6,6 +6,16 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.16] — 2026-12-12
+
+### Added
+- Holding Shift shows it, like the web UI: Run turns into Queue Prompt (Front) and unsaved dots hide. Settings → Comfy-GNOME → "Shift indicator" adds a "Shift" badge at the bottom right of the canvas (above Log / Preview), underlined tab titles, both, or neither.
+- LoRA Manager window: drop an image from the file manager, the queue or the media browser onto a LoRA card to set its preview, as in ComfyUI.
+
+### Fixed
+- Node menu: "Copy (Clipspace)" is on every node again (it disappeared on nodes without a picture, and while a sampler showed live previews). It copies the widget values too; "Paste (Clipspace)" fills same-named widgets and the image field, an empty one included.
+- Scrolling the queue and opening finished images no longer hitches: thumbnails (queue and media browser) are decoded and downscaled off the main thread instead of decoding full-size renders on it, and the image viewer decodes stills once, in the background.
+
 ## [0.2.0-beta.15] — 2026-12-11
 
 ### Added

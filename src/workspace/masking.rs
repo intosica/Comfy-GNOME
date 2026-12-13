@@ -162,6 +162,11 @@ impl Workspace {
 
     /// The node's `image_upload` combo (Load Image and friends): (slot index, value).
     pub(super) fn image_slot(&self, doc: &DocRef, id: &str) -> Option<(usize, String)> {
+        self.image_widget(doc, id).filter(|(_, v)| !v.is_empty())
+    }
+
+    /// The image-upload widget of node `id` (index, value), even when nothing is picked yet.
+    pub(super) fn image_widget(&self, doc: &DocRef, id: &str) -> Option<(usize, String)> {
         let d = doc.borrow();
         let n = graph_ref(&d).node(id)?;
         if n.ty == "ImageBBoxLayout" {
@@ -171,7 +176,7 @@ impl Workspace {
         prompt::widget_slots(n, reg.get(&n.ty)?)
             .into_iter()
             .find(|s| s.role == prompt::Role::Value && graph_view::truthy_opt(&s.input, "image_upload"))
-            .and_then(|s| Some((s.idx, s.value.as_str().filter(|v| !v.is_empty())?.to_owned())))
+            .map(|s| (s.idx, s.value.as_str().unwrap_or_default().to_owned()))
     }
 
     /// Paint a mask into a Load Image picture's alpha, as the web "Open in MaskEditor" does:

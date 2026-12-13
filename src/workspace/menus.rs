@@ -61,10 +61,17 @@ struct Clip {
     groups: Vec<workflow::Group>,
 }
 
+/// Like the frontend's `copyToClipspace`: any node can be copied, not only one with a picture.
+#[derive(Clone)]
+struct Clipspace {
+    image: Option<String>,
+    widgets: Vec<(String, Value)>,
+}
+
 thread_local! {
     static CLIP: RefCell<Option<Clip>> = const { RefCell::new(None) };
-    /// "Copy (Clipspace)": an image widget value to paste into another image node.
-    static CLIPSPACE: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// "Copy (Clipspace)": the node's picture (an image widget value) and its widget values.
+    static CLIPSPACE: RefCell<Option<Clipspace>> = const { RefCell::new(None) };
     /// pysssss "Follow execution": keep the running node centred.
     static FOLLOW: Cell<bool> = const { Cell::new(false) };
 }
@@ -367,11 +374,13 @@ impl Workspace {
             let (name, sub, ty) = (f("filename=")?, f("subfolder=")?, f("type=")?);
             Some(format!("{}{name} [{ty}]", if sub.is_empty() { String::new() } else { format!("{sub}/") }))
         });
-        let slot = self.image_slot(doc, &id).map(|(_, v)| v);
-        if let Some(v) = slot.or(shown) {
-            e.push(item("Copy (Clipspace)", self.act(doc, move |_, _| CLIPSPACE.set(Some(v.clone())))));
-        }
-        if self.image_slot(doc, &id).is_some() && CLIPSPACE.with_borrow(Option::is_some) {
+        // Frontend parity (`litegraphService.ts`): Copy is on every node, Paste whenever the
+        // clipspace holds something. Gating Copy on a visible picture hid it on fresh nodes and
+        // during sampling (live previews).
+        let image = self.image_slot(doc, &id).map(|(_, v)| v).or(shown);
+        let widgets = self.widget_values(doc, &id);
+        e.push(item("Copy (Clipspace)", self.act(doc, move |_, _| CLIPSPACE.set(Some(Clipspace { image: image.clone(), widgets: widgets.clone() })))));
+        if CLIPSPACE.with_borrow(Option::is_some) {
             let i = id.clone();
             e.push(item("Paste (Clipspace)", self.act(doc, move |w, d| w.paste_clipspace(d, &i))));
         }
@@ -579,13 +588,43 @@ impl Workspace {
         });
     }
 
+    /// `(name, value)` of each value widget on node `id`.
+    fn widget_values(&self, doc: &DocRef, id: &str) -> Vec<(String, Value)> {
+        let d = doc.borrow();
+        let reg = self.registry.borrow();
+        let Some((n, def)) = graph_ref(&d).node(id).and_then(|n| Some((n, reg.get(&n.ty)?))) else { return Vec::new() };
+        prompt::widget_slots(n, def).into_iter().filter(|s| s.role == prompt::Role::Value).map(|s| (s.name, s.value)).collect()
+    }
+
+    /// Frontend `pasteFromClipspace`: same-named widgets of the same kind take the copied
+    /// values, then an image widget takes the copied picture.
     fn paste_clipspace(&self, doc: &DocRef, id: &str) {
-        let (Some((idx, _)), Some(v)) = (self.image_slot(doc, id), CLIPSPACE.with_borrow(Clone::clone)) else { return };
+        let Some(c) = CLIPSPACE.with_borrow(Clone::clone) else { return };
+        let same_kind = |a: &Value, b: &Value| std::mem::discriminant(a) == std::mem::discriminant(b) || (a.is_number() && b.is_number());
+        let mut sets: Vec<(usize, Value)> = {
+            let d = doc.borrow();
+            let reg = self.registry.borrow();
+            let Some((n, def)) = graph_ref(&d).node(id).and_then(|n| Some((n, reg.get(&n.ty)?))) else { return };
+            prompt::widget_slots(n, def)
+                .into_iter()
+                .filter(|s| s.role == prompt::Role::Value)
+                .filter_map(|s| c.widgets.iter().find(|(k, v)| *k == s.name && same_kind(v, &s.value)).map(|(_, v)| (s.idx, v.clone())))
+                .collect()
+        };
+        // Any image widget takes the picture, an empty one too (a fresh Load Image).
+        if let (Some((idx, _)), Some(img)) = (self.image_widget(doc, id), c.image) {
+            sets.push((idx, Value::String(img)));
+        }
+        if sets.is_empty() {
+            return;
+        }
         {
             let mut d = doc.borrow_mut();
             let Some(n) = graph_mut(&mut d).nodes.iter_mut().find(|n| n.id == id) else { return };
-            if let Some(slot) = n.widgets_values.get_mut(idx) {
-                *slot = Value::String(v);
+            for (idx, v) in sets {
+                if let Some(slot) = n.widgets_values.get_mut(idx) {
+                    *slot = v;
+                }
             }
         }
         self.edited(doc);

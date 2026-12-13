@@ -6,7 +6,7 @@
 
 <p align="center">A native GTK4 / libadwaita frontend for <a href="https://github.com/comfyanonymous/ComfyUI">ComfyUI</a>, written in Rust.</p>
 
-<p align="center"><b>0.2.0-beta.15</b> — beta: fixes and features land fast, saved workflows stay compatible.
+<p align="center"><b>0.2.0-beta.16</b> — beta: fixes and features land fast, saved workflows stay compatible.
 See <a href="CHANGELOG.md">CHANGELOG.md</a>.</p>
 
 <p align="center"><img src="docs/screenshots/graph.png" alt="Comfy-GNOME editing a workflow"></p>
@@ -51,7 +51,8 @@ the backend's `userdata` folder.
   pending, running or finished job opens its workflow in a new tab.
 - **Video, audio and animations** — mp4/webm/mkv/mp3/wav/flac… outputs play in the lightbox (GStreamer) and the media browser; gif/webp animate. Lightbox buttons: **Compare** (before/after slider), **Crop**, **Paint** (save, or send to the workflow as a Load Image).
 - **Images** — previews on nodes and in the log pane, full-size lightbox with ←/→ stepping over a job's images,
-  and LoRA Manager in an in-app window (no host browser).
+  and LoRA Manager in an in-app window (no host browser) — drop an image from the file manager or the queue onto
+  a LoRA card to make it the preview.
 - **Extension hooks (WebKitGTK)** — a hidden WebKitGTK page runs custom node packs' own `web/` JavaScript runs against a shim of the ComfyUI frontend, so
   their Settings sections, dynamic inputs, runtime combo lists and hooks (LoRA Manager trigger words, Impact
   wildcard databanks, `Switch (Any)`) behave as they do upstream. HTML/DOM widgets such as LoRA Manager's row editor are drawn by a transparent WebView laid over the cairo canvas, so GTK and web content share one graph (see `docs/WEBKITGTK.md`). Drop a file anywhere on the window, not just
@@ -109,6 +110,7 @@ group, native or Flatpak — including a script's `python` and browser shim.
 | --- | --- |
 | Ctrl+Enter | Run |
 | Ctrl+Shift+Enter | Run at front of queue (same as Shift+Run) |
+| Hold Shift | Run turns into Queue Prompt (Front); a "Shift" badge and/or underlined tabs show it (Settings → Comfy-GNOME) |
 | Ctrl+Alt+Enter | Interrupt |
 | `.` | Fit view |
 | Esc | Leave subgraph / close lightbox |

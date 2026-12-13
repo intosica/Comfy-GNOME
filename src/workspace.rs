@@ -249,13 +249,13 @@ pub(super) fn drag_icon(source: &gtk::DragSource, thumb: &gtk::Image) {
     source.set_icon(Some(&paint), w / 2, h / 2);
 }
 
-struct ImageDrag {
-    paths: Vec<std::path::PathBuf>,
-    name: String,
-    query: Option<String>,
+pub(crate) struct ImageDrag {
+    pub paths: Vec<std::path::PathBuf>,
+    pub name: String,
+    pub query: Option<String>,
 }
 
-fn parse_image_drag(text: &str) -> Option<ImageDrag> {
+pub(crate) fn parse_image_drag(text: &str) -> Option<ImageDrag> {
     let v: serde_json::Value = serde_json::from_str(text).ok()?;
     let o = v.get(IMAGE_DRAG_KEY)?;
     Some(ImageDrag {
@@ -309,6 +309,8 @@ fn load_css() {
     let css = gtk::CssProvider::new();
     css.load_from_string(
         ".queue-thumb { border-radius: 6px; }
+         tabbar.cg-shift tab label { text-decoration: underline; }
+         .cg-shift-badge { padding: 4px 12px; border-radius: 6px; font-weight: bold; }
          popover.cg-menu > contents { padding: 0; }
          button.cg-menu-row { font-weight: normal; min-height: 30px; padding: 2px 4px; }
          textview.prompt-editor, textview.prompt-editor text { font-size: 11.5pt; }
@@ -1300,6 +1302,7 @@ impl Workspace {
         }
         ws.setup_navigation();
         ws.setup_tabs(&tab_bar);
+        ws.setup_shift_indicator(&run, &tab_bar);
         {
             let me = ws.clone();
             ws.tabs.connect_selected_page_notify(move |_| {
@@ -1807,11 +1810,12 @@ impl Workspace {
                             // Videos: the first frame, like the canvas's Load Video preview.
                             let res = gio::spawn_blocking(move || {
                                 let b = client.view_query(&key)?;
-                                if video { video_frame(&b).ok_or_else(|| "no ffmpeg".to_owned()) } else { Ok(b) }
+                                let b = if video { video_frame(&b).ok_or_else(|| "no ffmpeg".to_owned())? } else { b };
+                                thumb_texture(&b, 88).ok_or_else(|| "undecodable".to_owned())
                             })
                             .await;
-                            if let Ok(Ok(bytes)) = res {
-                                if let Ok(t) = gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
+                            if let Ok(Ok(t)) = res {
+                                {
                                     me.thumbs.borrow_mut().insert(q, t.clone());
                                     pic.set_pixel_size(44); // a video's icon was smaller
                                     pic.set_paintable(Some(&t));
@@ -2198,12 +2202,12 @@ impl Workspace {
                     .map(|i| (i.filename.clone(), i.query()))
                     .collect();
                 let first = items.first().map(|i| client.view_query(&i.1)).transpose()?;
-                Ok::<_, String>((items, first))
+                let tex = first.map(|b| gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(b)).ok());
+                Ok::<_, String>((items, tex))
             })
             .await;
             match got {
-                Ok(Ok((items, Some(bytes)))) => {
-                    let tex = gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)).ok();
+                Ok(Ok((items, Some(tex)))) => {
                     me.d2.show(tex.as_ref(), true);
                     *me.d2.items.borrow_mut() = if tex.is_some() { items } else { Vec::new() };
                 }
@@ -2309,8 +2313,15 @@ impl Workspace {
                 let (video, stack, cur, tools) = (video.clone(), stack.clone(), cur.clone(), tools.clone());
                 video.set_file(None::<&gio::File>);
                 glib::spawn_future_local(async move {
-                    match gio::spawn_blocking(move || fetch_media(client.as_ref(), &query)).await {
-                        Ok(Ok(bytes)) => {
+                    // Stills decode in the worker too: a full-size render took a main-loop frame or more.
+                    let got = gio::spawn_blocking(move || {
+                        fetch_media(client.as_ref(), &query).map(|b| {
+                            let tex = (!maybe_animated(&b)).then(|| gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&b[..])).ok()).flatten();
+                            (b, tex)
+                        })
+                    });
+                    match got.await {
+                        Ok(Ok((bytes, tex))) => {
                             if gen.get() != n {
                                 return;
                             }
@@ -2330,7 +2341,9 @@ impl Workspace {
                             }
                             stack.set_visible_child_name("pic");
                             tools.set_visible(true);
-                            if !play_anim(&pic, &bytes, &gen, n) {
+                            if let Some(t) = tex {
+                                pic.set_paintable(Some(&t));
+                            } else if !play_anim(&pic, &bytes, &gen, n) {
                                 match gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&bytes[..])) {
                                     Ok(tex) => pic.set_paintable(Some(&tex)),
                                     Err(e) => caption.set_text(&format!("{name}: {e}")),
@@ -4336,7 +4349,7 @@ impl Workspace {
             me.set_snap(always, grid);
             // Litegraph's enum: -1 hidden, 0 straight, 1 linear, 2 spline (the default).
             me.set_link_mode(v.get("Comfy.LinkRenderMode").and_then(Value::as_i64).map_or(2, |m| m as i32));
-            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY] {
+            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY, settings::SHIFT_IND] {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));
@@ -4632,6 +4645,21 @@ fn sync_video_audio(video: &gtk::Video) {
 
 /// Play a multi-frame gif/webp/apng on `pic`; false when it is a still (or undecodable) and
 /// the caller should show it as a plain texture. `gen` stops the loop once the lightbox moves on.
+/// Decode `bytes` scaled to fit `px`×`px` — call from a worker thread. A thumbnail shown at
+/// 44px must not decode (and upload to the GPU) a full-size render on the main thread: that
+/// is what made scrolling the queue hitch.
+pub(crate) fn thumb_texture(bytes: &[u8], px: i32) -> Option<gtk::gdk::Texture> {
+    let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(bytes));
+    let pb = gtk::gdk::gdk_pixbuf::Pixbuf::from_stream_at_scale(&stream, px, px, true, gio::Cancellable::NONE).ok()?;
+    #[allow(deprecated)]
+    Some(gtk::gdk::Texture::for_pixbuf(&pb))
+}
+
+/// GIF / WebP may animate (`play_anim`); anything else can be decoded off the main thread.
+fn maybe_animated(b: &[u8]) -> bool {
+    b.starts_with(b"GIF8") || (b.starts_with(b"RIFF") && b.get(8..12) == Some(b"WEBP"))
+}
+
 fn play_anim(pic: &gtk::Picture, bytes: &[u8], gen: &Rc<std::cell::Cell<u32>>, n: u32) -> bool {
     use gtk::gdk::gdk_pixbuf::{prelude::*, PixbufAnimation};
     let stream = gio::MemoryInputStream::from_bytes(&glib::Bytes::from(bytes));

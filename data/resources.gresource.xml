@@ -51,6 +51,7 @@
     <file preprocess="xml-stripblanks">icons/scalable/actions/cg-zoom-in-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/actions/cg-zoom-original-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/actions/cg-lucide-x-symbolic.svg</file>
+    <file preprocess="xml-stripblanks">icons/scalable/actions/cg-lucide-list-start-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/actions/cg-lucide-chevron-down-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/actions/cg-lucide-chevron-right-symbolic.svg</file>
     <file preprocess="xml-stripblanks">icons/scalable/actions/cg-lucide-check-symbolic.svg</file>

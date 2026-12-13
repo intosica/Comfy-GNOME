@@ -361,7 +361,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             text_editor_row(d, &g);
             caption_row(d, &g);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 8] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 9] = [
                 (SLOT_HOVER, "Socket hover", "Input/output dot under the pointer (widget inputs like find1/replace1 too): grow like ComfyUI, glow, outline ring, or nothing", &["Expand", "Glow", "Outline", "Off"], &["expand", "glow", "outline", "off"]),
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
@@ -370,6 +370,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
                 (RESIZE_GRIP, "Resize corner size", "The triangle at a node's bottom corner: shrinks and grows with zoom like ComfyUI, or stays one size on screen", &["Follows zoom", "Static"], &["zoom", "fixed"]),
                 (LORA_ROWS, "LoRA Manager rows", "Lora Loader (LoraManager): the extension's own editor in the node, or our simpler canvas list", &["Extension's editor", "Canvas list"], &["page", "canvas"]),
                 (SIZE_COPY, "Copy / paste node size", "Node menu: Copy Size, then Paste Size on the same kind of node or any node that can be resized to match", &["Show", "Hide"], &["on", "off"]),
+                (SHIFT_IND, "Shift indicator", "Extra cue while Shift is held: a \u{201c}Shift\u{201d} badge at the bottom right, underlined tab titles, or both. Run still turns into Queue Prompt (Front) and unsaved dots hide, like ComfyUI", &["Badge", "Underline tabs", "Both", "Off"], &["badge", "underline", "both", "off"]),
             ];
             for (key, title, sub, opts, vals) in rows {
                 let cur = d.values.borrow().get(key).and_then(Value::as_str).and_then(|c| vals.iter().position(|v| *v == c)).unwrap_or(0);
@@ -715,6 +716,13 @@ pub fn batch_step(cur: f64, up: bool) -> f64 {
         (false, false) => cur - 1.0,
     }
 }
+/// `indicator`|`underline`|`both`|`off`: what holding Shift shows (see `tabmenu::setup_shift_indicator`).
+pub const SHIFT_IND: &str = "ComfyGNOME.ShiftIndicator";
+thread_local!(static SHIFT_MODE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, false)) });
+/// (\u{201c}Shift\u{201d} badge, underlined tab titles)
+pub fn shift_indicator() -> (bool, bool) {
+    SHIFT_MODE.with(std::cell::Cell::get)
+}
 pub const LORA_ROWS: &str = "ComfyGNOME.LoraRows";
 /// `on`|`off`: node menu "Copy Size" / "Paste Size".
 pub const SIZE_COPY: &str = "ComfyGNOME.NodeSizeCopy";
@@ -754,6 +762,7 @@ pub fn apply_gnome(key: &str, v: &Value) {
         RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),
         SIZE_COPY => SIZE_COPY_ON.with(|c| c.set(s != "off")),
+        SHIFT_IND => SHIFT_MODE.with(|c| c.set((matches!(s, "" | "badge" | "indicator" | "both"), matches!(s, "underline" | "both")))),
         _ => return,
     }
     link_refresh();

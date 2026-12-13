@@ -622,12 +622,19 @@ impl Media {
                 let (pic2, p2, cache, g) = (pic.clone(), key.clone(), self.cache.clone(), self.gen.clone());
                 glib::spawn_future_local(async move {
                     // Videos show their first frame (ffmpeg); stills are read as they are.
-                    let bytes = gio::spawn_blocking(move || if video { super::video_frame_file(&p2) } else { std::fs::read(&p2).ok() }).await.ok().flatten();
+                    // Decoded and scaled in the worker (zoom tops out at 260px, ×2 for HiDPI).
+                    let tex = gio::spawn_blocking(move || {
+                        let b = if video { super::video_frame_file(&p2) } else { std::fs::read(&p2).ok() }?;
+                        super::thumb_texture(&b, 512)
+                    })
+                    .await
+                    .ok()
+                    .flatten();
                     if g.get() != gen {
                         return;
                     }
-                    if let Some(b) = bytes {
-                        if let Ok(t) = gtk::gdk::Texture::from_bytes(&gtk::glib::Bytes::from_owned(b)) {
+                    {
+                        if let Some(t) = tex {
                             cache.borrow_mut().insert(key.clone(), t.clone());
                             pic2.set_paintable(Some(&t));
                         }
