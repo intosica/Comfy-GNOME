@@ -6,6 +6,19 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.18] - 2026-12-14
+
+### Added
+- Minimap toggle: Alt+Shift+M (as in the web frontend), a minimap button next to the log's clear button, and a "Minimap" check in the canvas right-click menu; saved as `Comfy.Minimap.Visible`. Before, there was no way to switch the minimap back on once that setting was false.
+- Settings → Appearance → **Comfy-GNOME**: "Invert text colours" (flips every text colour on the canvas and in the window) and **Color Hunt theme** — browse Popular/New/Random palettes from colorhunt.co, or paste a palette link or code, to theme the canvas and window from those four colours.
+
+### Changed
+- Minimap redesigned: rounded card that follows the palette, with groups, links, coloured nodes and the view frame in the accent colour.
+
+### Fixed
+- Custom palettes without `light_theme` (e.g. Milk White) are detected as light from their background, and missing colours are filled from the default light/dark palette like the web frontend does, so text is readable again.
+- Button, label and LoRA-row text on the canvas now use the palette's widget text colours instead of fixed greys.
+
 ## [0.2.0-beta.17] — 2026-12-13
 
 ### Added

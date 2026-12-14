@@ -2076,7 +2076,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         cr.line_to(cx - sx * gl, y + gh);
         cr.line_to(cx, y + gh - gl);
         cr.fill().ok();
-        rgb(cr, 0xdddddd);
+        rgb(cr, if crate::theme::inverted() { 0x222222 } else { 0xdddddd });
         cr.set_font_size(22.0);
         cr.move_to(x + 8.0, y + 25.0);
         text::show(cr, &g.title);
@@ -2503,26 +2503,64 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
     text::show(cr, &format!("zoom {:.0}%", v.zoom * 100.0));
 
     if let Some((r, [k, ox, oy])) = minimap(s, w, h) {
-        rgba(cr, 0x000000, 0.55);
-        cr.rectangle(r[0], r[1], r[2], r[3]);
+        // A floating card in the palette's menu colours: groups as tinted areas, links as hairlines,
+        // nodes as rounded chips in their own colour, the view as an accent frame.
+        let menu = pal.comfy("comfy-menu-bg", if pal.light { 0xf5f5f5 } else { 0x242424 });
+        let accent = pal.comfy("accent", 0x3584e4);
+        // Uncoloured nodes as a tone of the menu text, so they stand out on light and dark cards alike.
+        let plain = crate::theme::mix(menu, pal.comfy("fg-color", if pal.light { 0x222222 } else { 0xdddddd }), 0.3);
+        rgba(cr, 0x000000, 0.25);
+        rounded_rect(cr, r[0] + 1.0, r[1] + 3.0, r[2], r[3], 10.0);
         cr.fill().ok();
+        rgba(cr, menu, 0.92);
+        rounded_rect(cr, r[0], r[1], r[2], r[3], 10.0);
+        cr.fill_preserve().ok();
         cr.save().ok();
-        cr.rectangle(r[0], r[1], r[2], r[3]);
         cr.clip();
-        for n in &s.nodes {
-            rgba(cr, if s.sel.contains(&n.id) { 0xffffff } else { n.color.unwrap_or(0x8899aa) }, 0.8);
-            cr.rectangle(ox + n.pos.0 * k, oy + (n.pos.1 - TITLE_H) * k, (n.size.0 * k).max(1.5), ((n.body_h() + TITLE_H) * k).max(1.5));
+        let at = |p: (f64, f64)| (ox + p.0 * k, oy + p.1 * k);
+        for g in &s.groups {
+            let [x, y, gw, gh] = g.rect;
+            rgba(cr, g.color.unwrap_or(0x8899aa), 0.22);
+            cr.rectangle(ox + x * k, oy + y * k, gw * k, gh * k);
             cr.fill().ok();
         }
-        rgb(cr, 0x7aa2ff);
-        cr.set_line_width(1.5);
+        rgba(cr, pal.lg("LINK_COLOR", 0x99aa99), 0.45);
+        cr.set_line_width(0.8);
+        for l in &s.links {
+            let (Some(a), Some(b)) = (s.nodes.get(l.from), s.nodes.get(l.to)) else { continue };
+            let (p, q) = (at(a.slot_pos(true, l.from_slot)), at(b.slot_pos(false, l.to_slot)));
+            cr.move_to(p.0, p.1);
+            cr.line_to(q.0, q.1);
+        }
+        cr.stroke().ok();
+        for n in &s.nodes {
+            let (x, y) = at((n.pos.0, n.pos.1 - TITLE_H));
+            let (nw, nh) = ((n.size.0 * k).max(2.0), ((n.body_h() + TITLE_H) * k).max(2.0));
+            rgba(cr, n.bgcolor.or(n.color).unwrap_or(plain), 0.95);
+            rounded_rect(cr, x, y, nw, nh, 1.5_f64.min(nw / 2.0));
+            cr.fill().ok();
+            rgba(cr, n.color.unwrap_or(crate::theme::mix(plain, pal.comfy("fg-color", if pal.light { 0x222222 } else { 0xdddddd }), 0.35)), 1.0);
+            cr.rectangle(x, y, nw, (TITLE_H * k).max(1.0));
+            cr.fill().ok();
+            if s.sel.contains(&n.id) {
+                rgb(cr, accent);
+                cr.set_line_width(1.2);
+                rounded_rect(cr, x - 0.5, y - 0.5, nw + 1.0, nh + 1.0, 2.0);
+                cr.stroke().ok();
+            }
+        }
         let (cx, cy) = (-v.offset.0 / v.zoom, -v.offset.1 / v.zoom);
-        cr.rectangle(ox + cx * k, oy + cy * k, w / v.zoom * k, h / v.zoom * k);
+        let vr = [ox + cx * k, oy + cy * k, w / v.zoom * k, h / v.zoom * k];
+        rgba(cr, accent, 0.14);
+        rounded_rect(cr, vr[0], vr[1], vr[2], vr[3], 3.0);
+        cr.fill_preserve().ok();
+        rgb(cr, accent);
+        cr.set_line_width(1.5);
         cr.stroke().ok();
         cr.restore().ok();
-        rgba(cr, 0xffffff, 0.3);
+        rgba(cr, if pal.light { 0x000000 } else { 0xffffff }, 0.12);
         cr.set_line_width(1.0);
-        cr.rectangle(r[0], r[1], r[2], r[3]);
+        rounded_rect(cr, r[0] + 0.5, r[1] + 0.5, r[2] - 1.0, r[3] - 1.0, 10.0);
         cr.stroke().ok();
     }
 
@@ -2677,6 +2715,10 @@ fn resize_left() -> bool {
     RESIZE_LEFT.with(std::cell::Cell::get)
 }
 
+pub fn minimap_on() -> bool {
+    MINIMAP.with(std::cell::Cell::get)
+}
+
 /// `Comfy.Minimap.Visible`.
 pub fn set_minimap(on: bool) {
     MINIMAP.with(|c| c.set(on));
@@ -2684,8 +2726,8 @@ pub fn set_minimap(on: bool) {
 
 /// Minimap rect (screen px) and the canvas→screen map `[scale, ox, oy]` fitting every node.
 fn minimap(s: &State, w: f64, h: f64) -> Option<([f64; 4], [f64; 3])> {
-    const MW: f64 = 180.0;
-    const MH: f64 = 120.0;
+    const MW: f64 = 220.0;
+    const MH: f64 = 140.0;
     if !MINIMAP.with(std::cell::Cell::get) || s.nodes.is_empty() || w < MW * 2.0 || h < MH * 2.0 {
         return None;
     }
@@ -2694,8 +2736,8 @@ fn minimap(s: &State, w: f64, h: f64) -> Option<([f64; 4], [f64; 3])> {
         b = [b[0].min(n.pos.0), b[1].min(n.pos.1 - TITLE_H), b[2].max(n.pos.0 + n.size.0), b[3].max(n.pos.1 + n.body_h())];
     }
     let (bw, bh) = ((b[2] - b[0]).max(1.0), (b[3] - b[1]).max(1.0));
-    let k = ((MW - 8.0) / bw).min((MH - 8.0) / bh);
-    let r = [w - MW - 10.0, h - MH - 10.0, MW, MH];
+    let k = ((MW - 16.0) / bw).min((MH - 16.0) / bh);
+    let r = [w - MW - 12.0, h - MH - 12.0, MW, MH];
     Some((r, [k, r[0] + (MW - bw * k) / 2.0 - b[0] * k, r[1] + (MH - bh * k) / 2.0 - b[1] * k]))
 }
 

@@ -591,7 +591,7 @@ pub fn draw(cr: &Context, w: &Widget, r: [f64; 4], linked: bool, scroll: f64) {
             cr.restore().ok();
         }
         WKind::Button | WKind::Label => {
-            rgb(cr, if matches!(w.kind, WKind::Label) { 0x777777 } else { 0xcccccc });
+            rgb(cr, if matches!(w.kind, WKind::Label) { wsec } else { wtxt });
             let t = fit(cr, &w.label, rw - 12.0);
             cr.move_to(x + (rw - width(cr, &t)) / 2.0, ty);
             super::text::show(cr, &t);
@@ -604,14 +604,14 @@ pub fn draw(cr: &Context, w: &Widget, r: [f64; 4], linked: bool, scroll: f64) {
             if on { cr.fill().ok(); } else { cr.set_line_width(1.2); cr.stroke().ok(); }
             let name = w.value["lora"].as_str().unwrap_or("None");
             let name = name.rsplit(['/', '\\']).next().unwrap_or(name);
-            cr.set_source_rgba(0.87, 0.87, 0.87, alpha);
+            rgb_a(cr, wtxt, alpha);
             cr.move_to(x + 24.0, ty);
             super::text::show(cr, &fit(cr, name, rw - 24.0 - 80.0));
-            rgb(cr, 0x888888);
+            rgb(cr, wsec);
             arrow(cr, x + rw - 69.0, y + ROW_H / 2.0, false);
             arrow(cr, x + rw - 9.0, y + ROW_H / 2.0, true);
             let s = format!("{:.2}", as_num(&w.value["strength"]));
-            rgb(cr, 0xdddddd);
+            rgb(cr, wtxt);
             cr.move_to(x + rw - 39.0 - width(cr, &s) / 2.0, ty);
             super::text::show(cr, &s);
         }

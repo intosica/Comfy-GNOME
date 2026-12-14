@@ -409,6 +409,7 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             title(d, category_label(c));
             if c == "Appearance" {
                 palette_row(d);
+                gnome_appearance(d);
             }
             let Some(cat) = cat else { return loading(d, "") };
             let defs: Vec<&SettingDef> = cat.defs.iter().filter(|s| s.category() == c && !skip(&s.id)).collect();
@@ -552,8 +553,9 @@ fn commit(d: &Rc<Dlg>, key: &str, v: Value) {
         let mode = v.as_i64().unwrap_or(2) as i32;
         d.ws.set_link_mode(mode);
     }
-    if key == PALETTE {
-        crate::theme::set(v.as_str().unwrap_or("dark"));
+    if key == PALETTE || key == INVERT_TEXT || key == COLOR_HUNT {
+        let vals = d.values.borrow().clone();
+        apply_theme(|k| vals.get(k).cloned());
         d.ws.redraw_canvases();
     }
     apply_gnome(key, &v);
@@ -579,7 +581,7 @@ fn commit(d: &Rc<Dlg>, key: &str, v: Value) {
         d.ws.d2.set_enabled(v.as_bool().unwrap_or(true));
     }
     if key == "Comfy.Minimap.Visible" {
-        crate::canvas::set_minimap(v.as_bool().unwrap_or(true));
+        super::set_minimap(v.as_bool().unwrap_or(true));
         d.ws.redraw_canvases();
     }
     if key == "Comfy.Execution.PreviewMethod" {
@@ -694,6 +696,15 @@ fn skip(id: &str) -> bool {
 }
 /// The web UI's own key: the chosen palette's id (`dark`, `light`, `nord`, a file stem in the themes folder, …).
 pub const PALETTE: &str = "Comfy.ColorPalette";
+/// Server settings: `true` inverts every text colour; a Color Hunt code (24 hex digits, "" = off) replaces the palette.
+pub const INVERT_TEXT: &str = "ComfyGNOME.InvertText";
+pub const COLOR_HUNT: &str = "ComfyGNOME.ColorHunt";
+
+/// Palette + Comfy-GNOME overrides from the stored settings (startup and live edits); callers redraw.
+pub fn apply_theme(get: impl Fn(&str) -> Option<Value>) {
+    crate::theme::set_overrides(get(INVERT_TEXT).and_then(|v| v.as_bool()).unwrap_or(false), get(COLOR_HUNT).as_ref().and_then(Value::as_str).unwrap_or(""));
+    crate::theme::set(get(PALETTE).as_ref().and_then(Value::as_str).unwrap_or("dark"));
+}
 
 /// Server setting (so every client shares it): `"inline"` or `"legacy"` (the default pop-up).
 pub const TEXT_EDITOR: &str = "ComfyGNOME.TextEditor";
@@ -859,6 +870,122 @@ fn palette_row(d: &Rc<Dlg>) {
     });
     r.add_suffix(&imp);
     g.add(&r);
+}
+
+/// Appearance → Comfy-GNOME: invert text, Color Hunt theme override.
+fn gnome_appearance(d: &Rc<Dlg>) {
+    let g = group(d, "Comfy-GNOME");
+    let inv = d.values.borrow().get(INVERT_TEXT).and_then(Value::as_bool).unwrap_or(false);
+    let r = adw::SwitchRow::builder().title("Invert text colours").subtitle("Every text colour flipped (canvas titles, widgets and the window), for palettes whose text is hard to read").active(inv).build();
+    let dd = d.clone();
+    r.connect_active_notify(move |r| commit(&dd, INVERT_TEXT, Value::Bool(r.is_active())));
+    g.add(&r);
+
+    let cur = d.values.borrow().get(COLOR_HUNT).and_then(Value::as_str).unwrap_or("").to_owned();
+    let exp = adw::ExpanderRow::builder()
+        .title("Color Hunt theme")
+        .subtitle(if cur.is_empty() { "Off: the colour palette above is used" } else { "Overrides the colour palette above" })
+        .build();
+    exp.add_prefix(&gtk::Image::from_icon_name("cg-applications-graphics-symbolic"));
+    if let Some(c) = crate::theme::hunt_colors(&cur) {
+        exp.add_suffix(&swatch(&c, 56, 18));
+    }
+    g.add(&exp);
+    let pick = |d: &Rc<Dlg>, code: String| {
+        commit(d, COLOR_HUNT, Value::from(code));
+        let cur = d.current.borrow().clone();
+        show(d, &cur);
+    };
+    // Code or link: colorhunt.co/palette/<code>.
+    let entry = adw::EntryRow::builder().title("Palette link or code from colorhunt.co").show_apply_button(true).build();
+    let dd = d.clone();
+    entry.connect_apply(move |e| {
+        let t = e.text().to_lowercase();
+        let code: String = t.trim().trim_end_matches('/').rsplit('/').next().unwrap_or("").chars().filter(|c| c.is_ascii_hexdigit()).collect();
+        if crate::theme::hunt_colors(&code).is_some() {
+            pick(&dd, code);
+        } else {
+            dd.status.set_text("Not a Color Hunt palette (24 hex digits, as in colorhunt.co/palette/…)");
+        }
+    });
+    exp.add_row(&entry);
+    let sort = adw::ComboRow::builder().title("Browse").model(&gtk::StringList::new(&["Popular", "New", "Random"])).build();
+    exp.add_row(&sort);
+    let flow = gtk::FlowBox::builder().selection_mode(gtk::SelectionMode::None).max_children_per_line(6).min_children_per_line(3).row_spacing(6).column_spacing(6).margin_top(8).margin_bottom(8).margin_start(8).margin_end(8).homogeneous(true).build();
+    let holder = gtk::ListBoxRow::builder().activatable(false).child(&flow).build();
+    exp.add_row(&holder);
+    let off = gtk::Button::builder().label("Turn off").halign(gtk::Align::End).css_classes(["flat"]).sensitive(!cur.is_empty()).build();
+    let dd = d.clone();
+    off.connect_clicked(move |_| pick(&dd, String::new()));
+    exp.add_row(&gtk::ListBoxRow::builder().activatable(false).child(&off).build());
+    let load = {
+        let (dd, flow) = (d.clone(), flow.clone());
+        Rc::new(move |sort: &'static str| {
+            while let Some(c) = flow.first_child() {
+                flow.remove(&c);
+            }
+            flow.append(&gtk::Spinner::builder().spinning(true).build());
+            let (dd, flow) = (dd.clone(), flow.clone());
+            gtk::glib::spawn_future_local(async move {
+                let got = gtk::gio::spawn_blocking(move || hunt_feed(sort)).await.ok().flatten();
+                while let Some(c) = flow.first_child() {
+                    flow.remove(&c);
+                }
+                let Some(codes) = got else {
+                    flow.append(&gtk::Label::builder().label("Couldn't reach colorhunt.co").css_classes(["dim-label"]).build());
+                    return;
+                };
+                for code in codes {
+                    let Some(c) = crate::theme::hunt_colors(&code) else { continue };
+                    let b = gtk::Button::builder().child(&swatch(&c, 96, 40)).tooltip_text(format!("colorhunt.co/palette/{code}")).css_classes(["flat", "hunt-swatch"]).build();
+                    let dd = dd.clone();
+                    b.connect_clicked(move |_| pick(&dd, code.clone()));
+                    flow.append(&b);
+                }
+            });
+        })
+    };
+    let first = Rc::new(std::cell::Cell::new(true));
+    let l = load.clone();
+    exp.connect_expanded_notify(move |e| {
+        if e.is_expanded() && first.replace(false) {
+            l("popular");
+        }
+    });
+    sort.connect_selected_notify(move |c| load(["popular", "new", "random"][c.selected() as usize]));
+}
+
+/// Four-stripe preview of a Color Hunt palette.
+fn swatch(c: &[u32; 4], w: i32, h: i32) -> gtk::DrawingArea {
+    let c = *c;
+    let a = gtk::DrawingArea::builder().content_width(w).content_height(h).valign(gtk::Align::Center).build();
+    a.set_draw_func(move |_, cr, w, h| {
+        let (w, h) = (w as f64, h as f64);
+        let r = 6.0_f64.min(h / 2.0);
+        cr.new_sub_path();
+        cr.arc(w - r, r, r, -std::f64::consts::FRAC_PI_2, 0.0);
+        cr.arc(w - r, h - r, r, 0.0, std::f64::consts::FRAC_PI_2);
+        cr.arc(r, h - r, r, std::f64::consts::FRAC_PI_2, std::f64::consts::PI);
+        cr.arc(r, r, r, std::f64::consts::PI, 1.5 * std::f64::consts::PI);
+        cr.close_path();
+        cr.clip();
+        for (i, x) in c.iter().enumerate() {
+            cr.set_source_rgb(((x >> 16) & 0xff) as f64 / 255.0, ((x >> 8) & 0xff) as f64 / 255.0, (x & 0xff) as f64 / 255.0);
+            cr.rectangle(0.0, h * i as f64 / 4.0, w, h / 4.0 + 0.5);
+            cr.fill().ok();
+        }
+    });
+    a
+}
+
+/// Palette codes from colorhunt.co's own feed (what its front page loads): `sort` = popular|new|random.
+fn hunt_feed(sort: &str) -> Option<Vec<String>> {
+    let r = ureq::post("https://colorhunt.co/php/feed.php")
+        .timeout(std::time::Duration::from_secs(15))
+        .send_form(&[("step", "0"), ("sort", sort), ("tags", ""), ("timeframe", "4000")])
+        .ok()?;
+    let v: Value = r.into_json().ok()?;
+    Some(v.as_array()?.iter().filter_map(|p| Some(p["code"].as_str()?.to_owned())).take(48).collect())
 }
 
 fn text_editor_row(d: &Rc<Dlg>, g: &adw::PreferencesGroup) {

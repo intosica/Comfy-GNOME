@@ -961,6 +961,10 @@ impl Workspace {
         e.push(Entry::Line);
         e.push(check(FOLLOW.get(), "Follow execution", || FOLLOW.set(!FOLLOW.get())));
         {
+            let me = self.clone();
+            e.push(check(crate::canvas::minimap_on(), "Minimap (Alt+Shift+M)", move || me.toggle_minimap()));
+        }
+        {
             let (me, d) = (self.clone(), doc.clone());
             e.push(sub("Go to node", move || me.goto_entries(&d)));
         }

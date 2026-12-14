@@ -653,6 +653,9 @@ impl Workspace {
         bottom_bar.append(&bottom_switcher);
         bottom_bar.append(&gap);
         let link_btn = gtk::Button::builder().icon_name("cg-insert-link-symbolic").tooltip_text("Link render mode").css_classes(["flat"]).build();
+        let map_btn = gtk::ToggleButton::builder().icon_name("cg-minimap-symbolic").tooltip_text("Minimap (Alt+Shift+M)").css_classes(["flat"]).build();
+        MAP_BTN.with(|b| *b.borrow_mut() = Some(map_btn.clone()));
+        bottom_bar.append(&map_btn);
         bottom_bar.append(&clear_log);
         bottom_bar.append(&link_btn);
         bottom_bar.append(&collapse);
@@ -1142,6 +1145,22 @@ impl Workspace {
                 gtk::ShortcutTrigger::parse_string("<Control>comma"),
                 Some(gtk::CallbackAction::new(move |_, _| {
                     me.open_settings();
+                    gtk::glib::Propagation::Stop
+                })),
+            ));
+            if let Some(b) = MAP_BTN.with(|b| b.borrow().clone()) {
+                let me = ws.clone();
+                b.connect_toggled(move |b| {
+                    if b.is_active() != canvas::minimap_on() {
+                        me.toggle_minimap();
+                    }
+                });
+            }
+            let me = ws.clone();
+            keys.add_shortcut(gtk::Shortcut::new(
+                gtk::ShortcutTrigger::parse_string("<Alt><Shift>m"),
+                Some(gtk::CallbackAction::new(move |_, _| {
+                    me.toggle_minimap();
                     gtk::glib::Propagation::Stop
                 })),
             ));
@@ -4311,6 +4330,18 @@ impl Workspace {
         self.root.add_controller(keys);
     }
 
+    /// Alt+Shift+M / canvas menu: toggle the minimap and persist `Comfy.Minimap.Visible`.
+    pub fn toggle_minimap(&self) {
+        let on = !canvas::minimap_on();
+        set_minimap(on);
+        self.redraw_canvases();
+        if let Some(c) = self.client.borrow().clone() {
+            glib::spawn_future_local(async move {
+                let _ = gio::spawn_blocking(move || c.set_setting("Comfy.Minimap.Visible", Value::from(on))).await;
+            });
+        }
+    }
+
     /// Persist `Comfy.LinkRenderMode` (server-wide) and apply it.
     fn save_link_mode(&self, mode: i32) {
         self.set_link_mode(mode);
@@ -4383,7 +4414,7 @@ impl Workspace {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));
-            canvas::set_minimap(v.get("Comfy.Minimap.Visible").and_then(Value::as_bool).unwrap_or(true));
+            set_minimap(v.get("Comfy.Minimap.Visible").and_then(Value::as_bool).unwrap_or(true));
             *me.preview_method.borrow_mut() = v
                 .get("Comfy.Execution.PreviewMethod")
                 .and_then(Value::as_str)
@@ -4394,7 +4425,7 @@ impl Workspace {
             me.set_side_themed(v.get(settings::SIDE_THEME).and_then(Value::as_bool).unwrap_or(false));
             (me.pin_toggle)(v.get(settings::PIN_TOGGLE).and_then(Value::as_bool).unwrap_or(false));
             crate::theme::set_server_palettes(v.get("Comfy.CustomColorPalettes"));
-            crate::theme::set(v.get(settings::PALETTE).and_then(Value::as_str).unwrap_or("dark"));
+            settings::apply_theme(|k| v.get(k).cloned());
             me.redraw_canvases();
             me.persist.set(v.get("Comfy.Workflow.Persist").and_then(Value::as_bool).unwrap_or(true));
             me.restore_session();
@@ -4789,4 +4820,18 @@ mod run_watch_tests {
         assert!(w(0.5).starts_with("[run] finished in 0:00 · peak RAM 91%") && !w(0.5).contains("swap grew"));
         assert!(w(3.0).contains("swap grew 3.0 GB"));
     }
+}
+
+thread_local!(static MAP_BTN: std::cell::RefCell<Option<gtk::ToggleButton>> = const { std::cell::RefCell::new(None) });
+
+/// Minimap on/off, keeping the dock button in step (its click comes back through `toggle_minimap`).
+pub fn set_minimap(on: bool) {
+    canvas::set_minimap(on);
+    MAP_BTN.with(|b| {
+        if let Some(b) = &*b.borrow() {
+            if b.is_active() != on {
+                b.set_active(on);
+            }
+        }
+    });
 }
