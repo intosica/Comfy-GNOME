@@ -232,9 +232,10 @@ impl Client {
     pub fn queue(&self) -> Result<Queue, String> {
         let v = self.get("/queue")?;
         let list = |key: &str| -> Vec<QueueItem> {
-            let entries = v[key].as_array().cloned().unwrap_or_default();
-            entries
-                .iter()
+            v[key]
+                .as_array()
+                .into_iter()
+                .flatten()
                 .filter_map(|e| {
                     let prompt = &e[2];
                     let mut seen: Vec<&str> = Vec::new();

@@ -32,6 +32,8 @@ pub struct Workspace {
     queue_list: gtk::ListBox,
     /// Serialised last `/queue` + `/history` snapshot — skip rebuilding identical lists.
     queue_key: Rc<RefCell<String>>,
+    /// A `/queue` fetch is already scheduled — WS event bursts coalesce into one.
+    queue_due: Rc<std::cell::Cell<bool>>,
     /// Queue row a Shift+click range starts from (prompt id of the last plain / Ctrl click).
     q_anchor: Rc<RefCell<String>>,
     /// Finished runs, oldest first (`GET /history`) — the queue's "Completed" list.
@@ -39,6 +41,9 @@ pub struct Workspace {
     /// Queue filter: `true` = only finished runs.
     queue_done: Rc<std::cell::Cell<bool>>,
     q_clear: gtk::Button,
+    q_count: gtk::Button,
+    /// Re-applies the Queue / batch settings to the sidebar bar and the top-bar batch button.
+    queue_ui: Rc<dyn Fn()>,
     /// Queue-row thumbnails, keyed by `/view` query.
     thumbs: Rc<RefCell<std::collections::HashMap<String, gtk::gdk::Texture>>>,
     /// Images the Preview tab is showing (caption, `/view` query) — what a click enlarges.
@@ -479,7 +484,7 @@ impl Workspace {
             static CSS: std::sync::Once = std::sync::Once::new();
             CSS.call_once(|| {
                 let css = gtk::CssProvider::new();
-                css.load_from_string("button.cg-soft-red { background: alpha(#e5484d, 0.22); } button.cg-soft-red:hover { background: alpha(#e5484d, 0.34); } button.cg-soft-red:disabled { background: alpha(#e5484d, 0.10); }");
+                css.load_from_string("button.cg-soft-red { background: alpha(#e5484d, 0.22); } button.cg-soft-red:hover { background: alpha(#e5484d, 0.34); } button.cg-soft-red:disabled { background: alpha(#e5484d, 0.10); } button.cg-qcount { min-width: 28px; padding-left: 8px; padding-right: 8px; background: alpha(currentColor, 0.06); color: alpha(currentColor, 0.7); font-weight: 600; }");
                 if let Some(d) = gtk::gdk::Display::default() {
                     gtk::style_context_add_provider_for_display(&d, &css, gtk::STYLE_PROVIDER_PRIORITY_APPLICATION);
                 }
@@ -491,25 +496,35 @@ impl Workspace {
         q_bar.set_margin_top(6);
         q_bar.set_margin_start(6);
         q_bar.set_margin_end(6);
-        q_bar.append(&q_clear);
-        let q_spacer = gtk::Box::new(gtk::Orientation::Horizontal, 0);
-        q_spacer.set_hexpand(true);
-        q_bar.append(&q_spacer);
+        // Pending count: a number-only, non-clickable segment linked to Clear queue; Settings (QUEUE_COUNT) picks the side.
+        q_clear.set_hexpand(true);
+        let q_count = gtk::Button::builder().label("0").can_target(false).focusable(false).css_classes(["cg-qcount", "numeric"]).build();
+        let q_pair = gtk::Box::builder().css_classes(["linked"]).hexpand(true).build();
+        q_pair.append(&q_count);
+        q_pair.append(&q_clear);
+        q_bar.append(&q_pair);
         q_bar.append(&q_reload);
         // Filter tabs (`reference/Queue Logic.png`): All = running/pending + completed.
         let q_all = gtk::ToggleButton::builder().label("All").active(true).build();
         let q_done = gtk::ToggleButton::builder().label("Completed").group(&q_all).build();
         let q_tabs = gtk::Box::new(gtk::Orientation::Horizontal, 0);
         q_tabs.add_css_class("linked");
-        q_tabs.set_halign(gtk::Align::Start);
-        q_tabs.set_margin_start(6);
-        q_tabs.set_margin_end(6);
+        q_all.set_hexpand(true);
+        q_done.set_hexpand(true);
         q_tabs.set_margin_bottom(6);
         q_tabs.append(&q_all);
         q_tabs.append(&q_done);
         let queue_page = gtk::Box::new(gtk::Orientation::Vertical, 0);
-        queue_page.append(&q_bar);
-        queue_page.append(&q_tabs);
+        // Button bar and tabs share one column, so the bar is exactly as wide as Completed | All.
+        let q_head = gtk::Box::builder().orientation(gtk::Orientation::Vertical).halign(gtk::Align::Start).margin_start(6).margin_end(6).build();
+        q_bar.set_margin_start(0);
+        q_bar.set_margin_end(0);
+        q_head.append(&q_bar);
+        q_head.append(&q_tabs);
+        // Reload sits in the bar (left/right of the pair) or, per QUEUE_RELOAD, out at the sidebar edge.
+        let q_top = gtk::Box::new(gtk::Orientation::Horizontal, 0);
+        q_top.append(&q_head);
+        queue_page.append(&q_top);
         queue_page.append(&q_scroller);
         side_stack.add_titled_with_icon(&queue_page, Some("queue"), "Queue", "cg-view-list-symbolic");
         // Nodes + MTB pages are added after the Workspace exists (they hold a clone of it).
@@ -777,6 +792,9 @@ impl Workspace {
         header.pack_end(&run);
         header.pack_end(&stop);
         header.pack_end(&count);
+        // Optional mode switch for the arrows (Settings → Comfy-GNOME → Queue & batch).
+        let batch_btn = gtk::MenuButton::builder().visible(false).css_classes(["flat"]).tooltip_text("Batch count arrow mode").build();
+        header.pack_end(&batch_btn);
         let save = gtk::Button::builder().icon_name("cg-document-save-symbolic").tooltip_text("Save Workflow (Ctrl+S)").build();
         header.pack_end(&save);
         header.pack_end(&fit);
@@ -853,6 +871,46 @@ impl Workspace {
             Rc::new(move || {
                 sg.set_visible(pn.get());
                 hg.set_visible(pn.get() && !sp.shows_sidebar());
+            })
+        };
+        let queue_ui: Rc<dyn Fn()> = {
+            let (tabs, all, done, qc, bb, bar, clr) = (q_tabs.clone(), q_all.clone(), q_done.clone(), q_count.clone(), batch_btn.clone(), q_pair.clone(), q_clear.clone());
+            let (qbar, qtop, rl) = (q_bar.clone(), q_top.clone(), q_reload.clone());
+            Rc::new(move || {
+                let [first, _, side, reload] = settings::queue_cfg();
+                let edge = reload == "edge";
+                let home: &gtk::Box = if edge { &qtop } else { &qbar };
+                if rl.parent().as_ref() != Some(home.upcast_ref()) {
+                    rl.unparent();
+                    home.append(&rl);
+                }
+                if !edge {
+                    qbar.reorder_child_after(&rl, if reload == "left" { None } else { Some(&bar) });
+                }
+                // At the edge the pair spans the full tab width; reload lines up with it on the far side.
+                rl.set_hexpand(edge);
+                rl.set_halign(if edge { gtk::Align::End } else { gtk::Align::Fill });
+                rl.set_valign(if edge { gtk::Align::Start } else { gtk::Align::Fill });
+                rl.set_margin_top(if edge { 6 } else { 0 });
+                rl.set_margin_end(if edge { 6 } else { 0 });
+                if first == "done" {
+                    tabs.reorder_child_after(&all, Some(&done));
+                } else {
+                    tabs.reorder_child_after(&done, Some(&all));
+                }
+                qc.set_visible(side != "off");
+                if side == "after" {
+                    bar.reorder_child_after(&qc, Some(&clr));
+                } else {
+                    bar.reorder_child_after(&clr, Some(&qc));
+                }
+                let (mode, n) = settings::batch_mode();
+                bb.set_label(&match mode.as_str() {
+                    "step" => format!("+{n}"),
+                    "odd" => "odd".to_owned(),
+                    _ => "×2".to_owned(),
+                });
+                bb.set_visible(settings::batch_button());
             })
         };
         let pin_toggle: Rc<dyn Fn(bool)> = {
@@ -967,10 +1025,13 @@ impl Workspace {
             back,
             queue_list,
             queue_key: Rc::default(),
+            queue_due: Rc::default(),
             q_anchor: Rc::default(),
             history: Rc::default(),
             queue_done: Rc::default(),
             q_clear: q_clear.clone(),
+            q_count: q_count.clone(),
+            queue_ui,
             thumbs: Rc::default(),
             preview_items: Rc::default(),
             monitor,
@@ -1074,6 +1135,36 @@ impl Workspace {
                 if let Some(c) = me.active_canvas() {
                     c.reset_view();
                 }
+            });
+            // Popover is rebuilt on every open, so it always shows the current setting.
+            let me = ws.clone();
+            batch_btn.set_create_popup_func(move |b| {
+                let (mode, n) = settings::batch_mode();
+                let pop = gtk::Popover::new();
+                let col = gtk::Box::new(gtk::Orientation::Vertical, 4);
+                let spin = gtk::SpinButton::with_range(1.0, 99.0, 1.0);
+                spin.set_value(n);
+                let mut first: Option<gtk::CheckButton> = None;
+                for (m, label) in [("double", "Double / halve"), ("step", "Step by"), ("odd", "Odd (1, 3, 5…)")] {
+                    let cb = gtk::CheckButton::with_label(label);
+                    cb.set_group(first.as_ref());
+                    first.get_or_insert_with(|| cb.clone());
+                    cb.set_active(mode == m);
+                    let (me2, spin2) = (me.clone(), spin.clone());
+                    cb.connect_toggled(move |c| if c.is_active() { me2.set_batch(m, spin2.value()) });
+                    if m == "step" {
+                        let row = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+                        row.append(&cb);
+                        row.append(&spin);
+                        col.append(&row);
+                    } else {
+                        col.append(&cb);
+                    }
+                }
+                let me = me.clone();
+                spin.connect_value_changed(move |sp| if settings::batch_mode().0 == "step" { me.set_batch("step", sp.value()) });
+                pop.set_child(Some(&col));
+                b.set_popover(Some(&pop));
             });
             let me = ws.clone();
             q_reload.connect_clicked(move |_| {
@@ -1657,15 +1748,36 @@ impl Workspace {
     /// `GET /queue` → rebuild the sidebar list (cheap; called on every WS status event).
     fn refresh_queue(&self) {
         let Some(client) = self.client.borrow().clone() else { return };
-        if !self.online.get() { return }
+        if !self.online.get() || self.queue_due.replace(true) { return }
         let me = self.clone();
-        glib::spawn_future_local(async move {
+        // Debounced: a batch fires several WS events per job; each used to rebuild the list.
+        glib::timeout_add_local_once(Duration::from_millis(150), move || { glib::spawn_future_local(async move {
+            me.queue_due.set(false);
             match gio::spawn_blocking(move || client.queue()).await {
                 Ok(Ok(q)) => me.set_queue(q),
                 Ok(Err(e)) => me.append_log(&format!("[queue] {e}")),
                 Err(_) => me.append_log("[queue] worker panicked"),
             }
-        });
+        }); });
+    }
+
+    /// Batch-mode button: apply, save to the backend's settings, refresh the button label.
+    fn set_batch(&self, mode: &str, n: f64) {
+        for (k, v) in [(settings::BATCH_STEP, Value::from(mode)), (settings::BATCH_N, Value::from(n))] {
+            settings::apply_gnome(k, &v);
+            if let Some(c) = self.client.borrow().clone() {
+                glib::spawn_future_local(async move {
+                    let _ = gio::spawn_blocking(move || c.set_setting(k, v)).await;
+                });
+            }
+        }
+        (self.queue_ui)();
+    }
+
+    pub(crate) fn apply_queue_ui(&self) {
+        (self.queue_ui)();
+        self.queue_key.borrow_mut().clear();
+        self.refresh_queue();
     }
 
     fn set_queue(&self, q: api::Queue) {
@@ -1681,6 +1793,7 @@ impl Workspace {
             self.queue_list.remove(&row);
         }
         self.q_clear.set_sensitive(!q.pending.is_empty());
+        self.q_count.set_label(&q.pending.len().to_string());
         let busy = !q.running.is_empty();
         self.stop_btn.set_sensitive(busy);
         self.interrupt_btn.set_sensitive(busy);
@@ -1688,7 +1801,15 @@ impl Workspace {
         if !done_only {
             // `once` here used to cap the list at one running + one pending row, which is why
             // only two queued jobs ever showed up.
-            for (running, item) in q.running.iter().map(|i| (true, i)).chain(q.pending.iter().map(|i| (false, i))) {
+            let mut live: Vec<_> = q.running.iter().map(|i| (true, i)).chain(q.pending.iter().map(|i| (false, i))).collect();
+            if settings::queue_cfg()[1] == "newest" {
+                live.reverse();
+            }
+            // Rendering every pending row froze the UI on big batches; the rest is a summary row.
+            const LIVE_MAX: usize = 50;
+            let hidden = live.len().saturating_sub(LIVE_MAX);
+            live.truncate(LIVE_MAX);
+            for (running, item) in live {
                 let row = adw::ActionRow::builder()
                     .title(format!("{} #{}", if running { "Running" } else { "Pending" }, item.number))
                     .subtitle(format!(
@@ -1752,6 +1873,10 @@ impl Workspace {
                     me2.show_menu(b, w, h, entries);
                 });
                 row.add_suffix(&more);
+                self.queue_list.append(&row);
+            }
+            if hidden > 0 {
+                let row = adw::ActionRow::builder().title(format!("+{hidden} more pending")).css_classes(["dim-label"]).activatable(false).selectable(false).build();
                 self.queue_list.append(&row);
             }
         }
@@ -2140,6 +2265,9 @@ impl Workspace {
                         if !h.iter().any(|x| x.prompt_id == e.prompt_id) {
                             h.push(e);
                         }
+                        // Same cap as load_history; oldest first in the vec.
+                        let extra = h.len().saturating_sub(100);
+                        h.drain(..extra);
                     }
                     me.refresh_queue();
                 }
@@ -4410,9 +4538,10 @@ impl Workspace {
             me.set_snap(always, grid);
             // Litegraph's enum: -1 hidden, 0 straight, 1 linear, 2 spline (the default).
             me.set_link_mode(v.get("Comfy.LinkRenderMode").and_then(Value::as_i64).map_or(2, |m| m as i32));
-            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY, settings::FIND_IN_TEXT, settings::TOGGLE_CIRCLE, settings::SHIFT_IND] {
+            for k in [settings::LINK_BTN, settings::LINK_SHOW, settings::RESIZE_SIDE, settings::RESIZE_GRIP, settings::SLOT_HOVER, settings::BATCH_STEP, settings::LORA_ROWS, settings::SIZE_COPY, settings::FIND_IN_TEXT, settings::TOGGLE_CIRCLE, settings::SHIFT_IND, settings::BATCH_N, settings::BATCH_BTN, settings::QUEUE_TABS, settings::QUEUE_ORDER, settings::QUEUE_COUNT, settings::QUEUE_RELOAD] {
                 settings::apply_gnome(k, v.get(k).unwrap_or(&Value::Null));
             }
+            me.apply_queue_ui();
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));
             set_minimap(v.get("Comfy.Minimap.Visible").and_then(Value::as_bool).unwrap_or(true));
             *me.preview_method.borrow_mut() = v

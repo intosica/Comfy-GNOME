@@ -329,6 +329,15 @@ fn clear(bx: &gtk::Box) {
     }
 }
 
+fn combo_row(d: &Rc<Dlg>, g: &adw::PreferencesGroup, key: &'static str, title: &str, sub: &str, opts: &[&str], vals: &'static [&'static str]) -> adw::ComboRow {
+    let cur = d.values.borrow().get(key).and_then(Value::as_str).map(|c| if c == "one" { "step" } else { c }).and_then(|c| vals.iter().position(|v| *v == c)).unwrap_or(0);
+    let r = adw::ComboRow::builder().title(title).subtitle(sub).model(&gtk::StringList::new(opts)).selected(cur as u32).build();
+    let dd = d.clone();
+    r.connect_selected_notify(move |c| commit(&dd, key, Value::from(vals[c.selected() as usize])));
+    g.add(&r);
+    r
+}
+
 fn title(d: &Rc<Dlg>, text: &str) {
     d.body.append(&gtk::Label::builder().label(text).xalign(0.0).css_classes(["title-2"]).margin_top(12).build());
     d.body.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -361,12 +370,11 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             text_editor_row(d, &g);
             caption_row(d, &g);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 10] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 9] = [
                 (SLOT_HOVER, "Socket hover", "Input/output dot under the pointer (widget inputs like find1/replace1 too): grow like ComfyUI, glow, outline ring, or nothing", &["Expand", "Glow", "Outline", "Off"], &["expand", "glow", "outline", "off"]),
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
                 (RESIZE_SIDE, "Resize corner side", "Node and group resize grips; the link slot stays on its side", &["Right", "Left"], &["right", "left"]),
-                (BATCH_STEP, "Batch count arrows", "The +/- beside Run: double/halve like ComfyUI (1, 2, 4, 8…), or step by one", &["Double / halve", "Step by 1"], &["double", "one"]),
                 (RESIZE_GRIP, "Resize corner size", "The triangle at a node's bottom corner: shrinks and grows with zoom like ComfyUI, or stays one size on screen", &["Follows zoom", "Static"], &["zoom", "fixed"]),
                 (LORA_ROWS, "LoRA Manager rows", "Lora Loader (LoraManager): the extension's own editor in the node, or our simpler canvas list", &["Extension's editor", "Canvas list"], &["page", "canvas"]),
                 (SIZE_COPY, "Copy / paste node size", "Node menu: Copy Size, then Paste Size on the same kind of node or any node that can be resized to match", &["Show", "Hide"], &["on", "off"]),
@@ -374,12 +382,29 @@ fn show(d: &Rc<Dlg>, page: &Page) {
                 (SHIFT_IND, "Shift indicator", "Extra cue while Shift is held: a \u{201c}Shift\u{201d} badge at the bottom right, underlined tab titles, or both. Run still turns into Queue Prompt (Front) and unsaved dots hide, like ComfyUI", &["Badge", "Underline tabs", "Both", "Off"], &["badge", "underline", "both", "off"]),
             ];
             for (key, title, sub, opts, vals) in rows {
-                let cur = d.values.borrow().get(key).and_then(Value::as_str).and_then(|c| vals.iter().position(|v| *v == c)).unwrap_or(0);
-                let r = adw::ComboRow::builder().title(title).subtitle(sub).model(&gtk::StringList::new(opts)).selected(cur as u32).build();
-                let dd = d.clone();
-                r.connect_selected_notify(move |c| commit(&dd, key, Value::from(vals[c.selected() as usize])));
-                g.add(&r);
+                combo_row(d, &g, key, title, sub, opts, vals);
             }
+            let g = group(d, "Queue & batch");
+            let step = combo_row(d, &g, BATCH_STEP, "Batch count arrows", "The +/- beside Run: double/halve like ComfyUI (1, 2, 4, 8…), step by a number you pick, or odd numbers (1, 3, 5, 7…)", &["Double / halve", "Step by…", "Odd"], &["double", "step", "odd"]);
+            let by = adw::SpinRow::with_range(1.0, 99.0, 1.0);
+            by.set_title("Step by");
+            by.set_subtitle("How far each arrow press moves the batch count");
+            by.set_value(d.values.borrow().get(BATCH_N).and_then(Value::as_f64).unwrap_or(1.0));
+            by.set_visible(step.selected() == 1);
+            let dd = d.clone();
+            by.connect_value_notify(move |r| commit(&dd, BATCH_N, Value::from(r.value())));
+            let by2 = by.clone();
+            step.connect_selected_notify(move |c| by2.set_visible(c.selected() == 1));
+            g.add(&by);
+            let on = d.values.borrow().get(BATCH_BTN).and_then(Value::as_str) == Some("on");
+            let r = adw::SwitchRow::builder().title("Batch mode button").subtitle("A small button between the batch count and Save that switches the arrow behaviour from the top bar").active(on).build();
+            let dd = d.clone();
+            r.connect_active_notify(move |r| commit(&dd, BATCH_BTN, Value::from(if r.is_active() { "on" } else { "off" })));
+            g.add(&r);
+            combo_row(d, &g, QUEUE_TABS, "Queue tab order", "Which filter tab comes first in the Queue sidebar", &["All, Completed", "Completed, All"], &["all", "done"]);
+            combo_row(d, &g, QUEUE_ORDER, "Queue order", "Running and pending jobs: first-queued on top (chronological), or newest on top with the running job nearest the finished list", &["Oldest first", "Newest first"], &["oldest", "newest"]);
+            combo_row(d, &g, QUEUE_COUNT, "Queued counter", "Number of pending jobs, joined to the Clear queue button", &["Left of Clear queue", "Right of Clear queue", "Hidden"], &["before", "after", "off"]);
+            combo_row(d, &g, QUEUE_RELOAD, "Reload button", "Where the queue reload button sits: in line with Clear queue (which then stops short of the tabs\u{2019} edge), or at the sidebar edge so Clear queue spans the full tab width", &["Right of Clear queue", "Left of Clear queue", "Sidebar edge"], &["right", "left", "edge"]);
             let g = group(d, "Sidebar");
             side_theme_row(d, &g);
             let r = adw::SwitchRow::builder()
@@ -559,6 +584,9 @@ fn commit(d: &Rc<Dlg>, key: &str, v: Value) {
         d.ws.redraw_canvases();
     }
     apply_gnome(key, &v);
+    if matches!(key, BATCH_STEP | BATCH_N | BATCH_BTN | QUEUE_TABS | QUEUE_ORDER | QUEUE_COUNT | QUEUE_RELOAD) {
+        d.ws.apply_queue_ui();
+    }
     if key == RESIZE_SIDE || key == RESIZE_GRIP || key == SLOT_HOVER {
         d.ws.redraw_canvases();
     }
@@ -751,17 +779,41 @@ pub const RESIZE_SIDE: &str = "ComfyGNOME.ResizeSide";
 pub const SLOT_HOVER: &str = "ComfyGNOME.SlotHover";
 /// `zoom`|`fixed`: resize corner follows canvas zoom, or keeps a fixed screen size.
 pub const RESIZE_GRIP: &str = "ComfyGNOME.ResizeGrip";
-/// `double`|`one`: batch-count arrows double/halve (ComfyUI's `BatchCountEdit`) or step by 1.
+/// `double`|`step`|`odd` (old `one` = step by 1): what the batch-count arrows do.
 pub const BATCH_STEP: &str = "ComfyGNOME.BatchStep";
-thread_local!(static BATCH_DOUBLE: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
+pub const BATCH_N: &str = "ComfyGNOME.BatchStepBy";
+/// `on`|`off`: the top-bar button that switches the batch mode.
+pub const BATCH_BTN: &str = "ComfyGNOME.BatchButton";
+/// `all`|`done`: first Queue-sidebar tab. `oldest`|`newest`: live job order. `before`|`after`|`off`: queue counter button.
+pub const QUEUE_TABS: &str = "ComfyGNOME.QueueTabs";
+pub const QUEUE_ORDER: &str = "ComfyGNOME.QueueOrder";
+pub const QUEUE_COUNT: &str = "ComfyGNOME.QueueCount";
+/// `right`|`left`: reload beside the Clear queue pair; `edge`: at the sidebar edge.
+pub const QUEUE_RELOAD: &str = "ComfyGNOME.QueueReload";
+thread_local! {
+    static BATCH: std::cell::RefCell<(String, f64)> = std::cell::RefCell::new(("double".into(), 1.0));
+    static QUEUE_CFG: std::cell::RefCell<[String; 4]> = std::cell::RefCell::new(["all".into(), "oldest".into(), "before".into(), "right".into()]);
+}
+pub fn batch_mode() -> (String, f64) {
+    BATCH.with(|b| b.borrow().clone())
+}
+thread_local!(static BATCH_ON: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+pub fn batch_button() -> bool {
+    BATCH_ON.with(std::cell::Cell::get)
+}
+pub fn queue_cfg() -> [String; 4] {
+    QUEUE_CFG.with(|c| c.borrow().clone())
+}
 /// Next batch count after an arrow press (`up`), per `BATCH_STEP`; the caller clamps.
 pub fn batch_step(cur: f64, up: bool) -> f64 {
-    let double = BATCH_DOUBLE.with(std::cell::Cell::get);
-    match (double, up) {
-        (true, true) => cur * 2.0,
-        (true, false) => (cur / 2.0).floor(),
-        (false, true) => cur + 1.0,
-        (false, false) => cur - 1.0,
+    let (mode, n) = batch_mode();
+    match (mode.as_str(), up) {
+        ("step", true) => cur + n,
+        ("step", false) => cur - n,
+        ("odd", true) => cur + if cur % 2.0 == 0.0 { 1.0 } else { 2.0 },
+        ("odd", false) => cur - if cur % 2.0 == 0.0 { 1.0 } else { 2.0 },
+        (_, true) => cur * 2.0,
+        (_, false) => (cur / 2.0).floor(),
     }
 }
 /// `indicator`|`underline`|`both`|`off`: what holding Shift shows (see `tabmenu::setup_shift_indicator`).
@@ -807,7 +859,21 @@ pub fn apply_gnome(key: &str, v: &Value) {
         LINK_BTN => LINK_CFG.with(|c| c.borrow_mut().0 = if s.is_empty() { "menu".into() } else { s.into() }),
         LINK_SHOW => LINK_CFG.with(|c| c.borrow_mut().1 = if s.is_empty() { "always".into() } else { s.into() }),
         RESIZE_SIDE => crate::canvas::set_resize_left(s == "left"),
-        BATCH_STEP => BATCH_DOUBLE.with(|c| c.set(s != "one")),
+        BATCH_STEP => BATCH.with(|b| {
+            let mut b = b.borrow_mut();
+            // pre-0.2.0-beta.19 "one" = step by 1
+            if s == "one" { b.1 = 1.0 }
+            b.0 = match s { "one" => "step", "step" | "odd" => s, _ => "double" }.into();
+        }),
+        BATCH_N => BATCH.with(|b| b.borrow_mut().1 = v.as_f64().unwrap_or(1.0).clamp(1.0, 99.0)),
+        BATCH_BTN | QUEUE_TABS | QUEUE_ORDER | QUEUE_COUNT | QUEUE_RELOAD => {
+            let i = [QUEUE_TABS, QUEUE_ORDER, QUEUE_COUNT, QUEUE_RELOAD].iter().position(|k| *k == key);
+            if let Some(i) = i {
+                QUEUE_CFG.with(|c| c.borrow_mut()[i] = if s.is_empty() { ["all", "oldest", "before", "right"][i].into() } else { s.into() });
+            } else {
+                BATCH_ON.with(|c| c.set(s == "on"));
+            }
+        }
         SLOT_HOVER => crate::canvas::set_hover_fx(s),
         RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),

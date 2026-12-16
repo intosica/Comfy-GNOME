@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
 """Simulated backend for README screenshots: real ComfyUI routes the app uses, fake data.
 
-    python3 tools/demo/mock_backend.py [--port 8199]
+    python3 tools/demo/mock_backend.py [--port 8199] [--step 0.25] [--settings '{"Comfy.ColorPalette": "nord"}']
 
-Deterministic data only; nothing here touches a real ComfyUI install. The graph is a small
-Anima text-to-image workflow (tools/demo/workflow.json, taken from ComfyUI_00004.png) with a subgraph
-definition, so the UI shows combo/number/text widgets, typed wires and a runnable queue.
+Nothing here touches a real ComfyUI install or a model. The graph is a hand-made SDXL text-to-image workflow
+(tools/demo/workflow.json); "generations" are procedural landscapes (tools/demo/scenes.py). Run queues a job:
+the KSampler streams progress and noisy-to-clean preview frames, then the result lands in the history.
 """
 import argparse
+import functools
+import sys
+import threading
+import uuid
 import base64
 import hashlib
 import itertools
@@ -40,7 +44,7 @@ NODES = {
     "SaveImage": dict(cat="image", out=[], req={"images": ["IMAGE"], "filename_prefix": ["STRING", {"default": "ComfyUI"}]}),
     # Target of "Open in New Workflow" and of a dropped picture (`image_upload` adds the picker).
     "LoadImage": dict(cat="image", out=["IMAGE", "MASK"],
-                      req={"image": [["example.png", "harbour_00003_.png"], {"image_upload": True}]}),
+                      req={"image": [["example.png", "landscape_00001_.png"], {"image_upload": True}]}),
     "LoraLoader": dict(cat="loaders", out=["MODEL", "CLIP"],
                        req={"model": ["MODEL"], "clip": ["CLIP"],
                             "lora_name": [["anime_linework_xl.safetensors", "film_grain_xl.safetensors", "detail_slider_xl.safetensors"]],
@@ -52,11 +56,11 @@ NODES = {
                                 "Select the Wildcard to add to the text": [["Select the Wildcard to add to the text", "__lighting__", "__style__"]],
                                 "seed": ["INT", {"default": 0, "min": 0, "max": 2**32}]}),
     "UNETLoader": dict(cat="advanced/loaders", out=["MODEL"],
-                       req={"unet_name": [["anima-base-v1.0.safetensors", "flux1-dev.safetensors"]],
+                       req={"unet_name": [["flux1-dev.safetensors", "sd3.5_medium.safetensors"]],
                             "weight_dtype": [["default", "fp8_e4m3fn", "fp8_e5m2"]]}),
-    "VAELoader": dict(cat="loaders", out=["VAE"], req={"vae_name": [["qwen_image_vae.safetensors", "ae.safetensors"]]}),
+    "VAELoader": dict(cat="loaders", out=["VAE"], req={"vae_name": [["sdxl_vae.safetensors", "ae.safetensors"]]}),
     "CLIPLoader": dict(cat="advanced/loaders", out=["CLIP"],
-                       req={"clip_name": [["qwen_3_06b_base.safetensors", "t5xxl_fp16.safetensors"]],
+                       req={"clip_name": [["clip_l.safetensors", "t5xxl_fp16.safetensors"]],
                             "type": [["stable_diffusion", "stable_cascade", "sd3", "flux"]],
                             "device": [["default", "cpu"]]}, opt={}),
     "SaveImageAdvanced": dict(cat="image", out=[],
@@ -68,29 +72,24 @@ NODES = {
                                        opt={"model": ["MODEL"], "clip": ["CLIP"]}),
 }
 
-TEMPLATES = ["Text to image", "Image to image", "SDXL turbo", "Upscale 2×", "Inpaint"]
-SUBGRAPH_ID = "b1f4c2a7-5e3d-4a9c-9b21-77d0c15aa3e1"
 
-NODE_TEMPLATES = {
-    "Text to image": "2026-01-04_09-12-01 ComfyUI_0007",
-    "Image to image": "img2img_soft_light",
-    "SDXL turbo": "sdxl_turbo_1024",
-    "Upscale 2×": "upscale_x2_lanczos",
-    "Inpaint": "inpaint_face_region",
-}
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import scenes  # noqa: E402
 
-
-def graph_for(name):
-    """The screenshot workflow: ComfyUI_00004.png's embedded graph (tools/demo/workflow.json), whatever the name."""
-    with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "workflow.json")) as f:
-        return json.load(f)
+HERE = os.path.dirname(os.path.abspath(__file__))
+WORKFLOW = open(os.path.join(HERE, "workflow.json"), "rb").read()
+WORKFLOWS = ["Text to image", "Lighthouse at dusk", "Alpine lake", "Upscale 2x", "Landscapes/Aurora pines"]
+SETTINGS = {"Comfy.Queue.History.Expanded": True, "Comfy.Workflow.AutoSave": "off", "Comfy.Locale": "en",
+            "LiteGraph.Canvas.MaximumFps": 60, "Comfy.SnapToGrid.GridSize": 20, "pysssss.SnapToGrid": False,
+            "Comfy.LinkRenderMode": 2}
+STEPS, STEP = 20, 0.25
 
 
+@functools.lru_cache(maxsize=None)
 def node_info():
     out = {}
     for name, d in NODES.items():
-        req = {k: (v if isinstance(v, list) and v and isinstance(v[0], str) and len(v) == 2 and isinstance(v[1], dict)
-                   else v) for k, v in d["req"].items()}
+        req = d["req"]
         out[name] = dict(name=name, display_name=name, category=d["cat"], description="",
                          input=dict(required=req, optional=d.get("opt", {})),
                          input_order=dict(required=list(req)), output=d["out"],
@@ -99,39 +98,90 @@ def node_info():
     return out
 
 
-# The simulated result: ComfyUI_00004.png (the workflow's own output), downsized to 512 px.
-RESULT = open(os.path.join(os.path.dirname(__file__), "result.jpg"), "rb").read()
-# An output picture the way ComfyUI saves one: a PNG whose `workflow` tEXt chunk holds the graph.
-# Dropping it on the canvas must open that workflow, not a Load Image node.
-META_PNG = b""
+@functools.lru_cache(maxsize=None)
+def rows(k):
+    return scenes.render(k % len(scenes.SCENES))
 
 
-def _meta_png() -> bytes:
-    """Grey 512x512 PNG carrying tools/demo/workflow.json in a `workflow` text chunk."""
-    import struct
-    import zlib
-
-    def chunk(kind: bytes, data: bytes) -> bytes:
-        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", zlib.crc32(kind + data) & 0xFFFFFFFF)
-
-    graph = open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "workflow.json"), "rb").read()
-    w = h = 512
-    raw = b"".join(b"\x00" + bytes([90 + (y % 40)]) * w for y in range(h))
-    return (b"\x89PNG\r\n\x1a\n"
-            + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 0, 0, 0, 0))
-            + chunk(b"tEXt", b"workflow\x00" + graph)
-            + chunk(b"IDAT", zlib.compress(raw, 9))
-            + chunk(b"IEND", b""))
+@functools.lru_cache(maxsize=None)
+def image(k):
+    """Output PNG `k`, carrying the workflow in a `workflow` tEXt chunk like a real ComfyUI save."""
+    return scenes.png(rows(k), ("workflow", WORKFLOW))
 
 
-META_PNG = _meta_png()
+def frame(k, step):
+    return scenes.png(scenes.noisy(rows(k), (step / STEPS) ** 1.5, k * 100 + step))
 
-STATE = dict(queue=[], history={}, counter=0)
+
+def name_index(filename):
+    digits = "".join(ch for ch in filename if ch.isdigit())
+    return int(digits or 0)
+
+
+LOCK = threading.Lock()
+STATE = dict(pending=[], running=None, history={}, number=0, image=0, events=[])
 NOW = time.time()
-PROMPTS = [
-    ("3f9c11aa-0b6e-4a3e-9c02-5f8d1b7e5a10", 100.0, "harbour"),
-    ("b2d40c77-1a9d-4f21-8a63-2ee71c4b9d38", 74.5, "harbour_seed41"),
-]
+
+
+def emit(kind, data=None, binary=None):
+    with LOCK:
+        STATE["events"].append((kind, data, binary))
+
+
+def history_entry(pid, number, images, start, end):
+    return dict(prompt=[number, pid, {}, {"client_id": "comfy-gnome-demo"}, ["469"]],
+                outputs={"469": dict(images=[dict(filename=f"landscape_{i:05d}_.png", subfolder="", type="output")
+                                             for i in images])},
+                status=dict(status_str="success", completed=True,
+                            messages=[["execution_start", {"prompt_id": pid, "timestamp": start * 1000}],
+                                      ["execution_success", {"prompt_id": pid, "timestamp": end * 1000}]]),
+                meta={})
+
+
+# Earlier "runs": two from yesterday, three from today, one to four pictures each.
+for n, (ago, count, dur) in enumerate([(30 * 3600, 2, 41.0), (26 * 3600, 1, 38.5), (3 * 3600, 4, 96.0),
+                                       (2 * 3600, 1, 22.0), (40 * 60, 2, 47.5)], start=1):
+    imgs = list(range(STATE["image"] + 1, STATE["image"] + count + 1))
+    STATE["image"] += count
+    pid = str(uuid.UUID(int=n * 7919))
+    STATE["history"][pid] = history_entry(pid, n, imgs, NOW - ago - dur, NOW - ago)
+    STATE["number"] = n
+
+
+def worker():
+    """Run queued jobs one at a time: progress + preview frames on KSampler 462, then a result on SaveImage 469."""
+    while True:
+        with LOCK:
+            job = STATE["pending"].pop(0) if STATE["pending"] and not STATE["running"] else None
+            if job:
+                STATE["running"] = job
+                left = len(STATE["pending"]) + 1
+        if not job:
+            time.sleep(0.1)
+            continue
+        number, pid = job
+        k = STATE["image"] + 1
+        start = time.time()
+        emit("status", {"status": {"exec_info": {"queue_remaining": left}}})
+        emit("execution_start", {"prompt_id": pid})
+        emit("executing", {"node": "462", "prompt_id": pid})
+        for step in range(1, STEPS + 1):
+            emit("progress", {"value": step, "max": STEPS, "node": "462", "prompt_id": pid})
+            meta = json.dumps({"node_id": "462", "display_node_id": "462", "parent_node_id": None,
+                               "real_node_id": "462", "prompt_id": pid}).encode()
+            emit(None, None, struct.pack(">II", 4, len(meta)) + meta + frame(k, step))
+            time.sleep(STEP)
+        with LOCK:
+            STATE["image"] = k
+            STATE["history"][pid] = history_entry(pid, number, [k], start, time.time())
+            STATE["running"] = None
+            left = len(STATE["pending"])
+        out = STATE["history"][pid]["outputs"]["469"]
+        emit("executing", {"node": "469", "prompt_id": pid})
+        emit("executed", {"node": "469", "display_node": "469", "output": out, "prompt_id": pid})
+        emit("executing", {"node": None, "prompt_id": pid})
+        emit("execution_success", {"prompt_id": pid})
+        emit("status", {"status": {"exec_info": {"queue_remaining": left}}})
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -162,39 +212,39 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(hdr + payload)
         self.wfile.flush()
 
+    def ws(self):
+        key = self.headers.get("Sec-WebSocket-Key", "")
+        accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
+        self.send_response(101, "Switching Protocols")
+        self.send_header("Upgrade", "websocket")
+        self.send_header("Connection", "Upgrade")
+        self.send_header("Sec-WebSocket-Accept", accept.decode())
+        self.end_headers()
+        self.wfile.flush()
+        with LOCK:
+            seen = len(STATE["events"])
+        try:
+            self.ws_send(1, json.dumps({"type": "status", "data": {"status": {"exec_info": {"queue_remaining": 0}}, "sid": "demo"}}).encode())
+            while True:
+                with LOCK:
+                    new = STATE["events"][seen:]
+                seen += len(new)
+                for kind, data, binary in new:
+                    if binary is not None:
+                        self.ws_send(2, binary)
+                    else:
+                        self.ws_send(1, json.dumps({"type": kind, "data": data}).encode())
+                time.sleep(0.05)
+        except Exception:
+            return
+
     def do_GET(self):
         u = urlparse(self.path)
-        p, q = unquote(u.path), parse_qs(u.query)
+        p = unquote(u.path)
         if p in ("/", "/index.html"):
             return self.send(200, b"<!doctype html><title>mock</title><p>mock ComfyUI", "text/html")
         if p == "/ws":
-            # Minimal RFC 6455 upgrade; the socket stays open so the app sees a live connection.
-            key = self.headers.get("Sec-WebSocket-Key", "")
-            accept = base64.b64encode(hashlib.sha1((key + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11").encode()).digest())
-            self.send_response(101, "Switching Protocols")
-            self.send_header("Upgrade", "websocket")
-            self.send_header("Connection", "Upgrade")
-            self.send_header("Sec-WebSocket-Accept", accept.decode())
-            self.end_headers()
-            self.wfile.flush()
-            try:
-                if not PREVIEW:
-                    while True:
-                        time.sleep(30)
-                        self.wfile.write(b"")  # keep-alive; client pings are fine to ignore
-                # Simulated sampling: progress + type-4 frames on the KSampler (node 462),
-                # exactly what the real backend sends once the feature-flag handshake lands.
-                pid = "demo-live"
-                for step in itertools.cycle(range(1, 21)):
-                    self.ws_send(1, json.dumps({"type": "executing", "data": {"node": "462", "prompt_id": pid}}).encode())
-                    self.ws_send(1, json.dumps({"type": "progress_state", "data": {"nodes": {
-                        "462": {"state": "running", "value": step, "max": 20}}}}).encode())
-                    meta = json.dumps({"node_id": "462", "display_node_id": "462", "parent_node_id": None,
-                                       "real_node_id": "462", "prompt_id": pid}).encode()
-                    self.ws_send(2, struct.pack(">II", 4, len(meta)) + meta + RESULT)
-                    time.sleep(0.25)
-            except Exception:
-                return
+            return self.ws()
         if p == "/system_stats":
             return self.send(200, dict(system=dict(os="posix", comfyui_version="0.3.40", python_version="3.12.4",
                                                     pytorch_version="2.5.1", ram_total=68719476736, ram_free=25769803776),
@@ -202,59 +252,39 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/object_info":
             return self.send(200, node_info())
         if p == "/api/userdata":
-            return self.send(200, [dict(path=f"{n}.json", size=4200, modified=1767225600) for n in
-                                   [TEMPLATES[0], "Anima - Reference", "ComfyUI_00004", "portrait_lighting",
-                                    "Portraits/portrait_lighting"]])
+            return self.send(200, [dict(path=f"{n}.json", size=4200, modified=1767225600) for n in WORKFLOWS])
         if p.startswith("/api/userdata/"):
-            name = p.rsplit("/", 1)[-1]
-            return self.send(200, graph_for(name), "application/json")
+            return self.send(200, WORKFLOW, "application/json")
         if p == "/api/settings":
-            return self.send(200, {"Comfy.Queue.History.Expanded": True, "Comfy.Workflow.AutoSave": "off",
-                                   "Comfy.Locale": "en", "LiteGraph.Canvas.MaximumFps": 60,
-                                   "Comfy.SnapToGrid.GridSize": 20, "pysssss.SnapToGrid": False,
-                                   "Comfy.LinkRenderMode": 2})
+            return self.send(200, SETTINGS)
         if p == "/queue":
             # Real wire shape: entries are [number, prompt_id, prompt, extra_data, outputs].
-            def entry(i):
-                return [i, f"demo-{i}", {"1": {"class_type": "KSampler"}}, {}, ["469"]]
-            pending = [entry(i) for i in range(1, STATE["counter"] + 1)]
-            return self.send(200, dict(queue_running=[], queue_pending=pending))
+            def entry(job):
+                return [job[0], job[1], {"462": {"class_type": "KSampler"}, "469": {"class_type": "SaveImage"}}, {}, ["469"]]
+            with LOCK:
+                return self.send(200, dict(queue_running=[entry(STATE["running"])] if STATE["running"] else [],
+                                           queue_pending=[entry(j) for j in STATE["pending"]]))
         if p == "/history":
-            items = {}
-            for n, (pid, dur, prefix) in enumerate(PROMPTS):
-                # Real wire shape: one object per image (`/history` nests them under
-                # outputs[node].images); a list here shows up as an empty filename.
-                # Distinct names per run: harbour_00003_.png is the metadata picture, the rest are
-                # plain JPEGs, so both drop branches (workflow / Load Image) are reachable.
-                stamps = [dict(filename=f"harbour_{i:05d}_.png", subfolder="", type="output")
-                          for i in (3 * n + 3, 3 * n + 2, 3 * n + 1)]
-                end = NOW - 60.0 * (len(items) + 1)
-                items[pid] = dict(prompt=[0, pid, {}, {"client_id": "comfy-gnome-demo"}, ["469"]],
-                                  outputs={"469": dict(images=stamps)}, status=dict(status_str="success", completed=True,
-                                                                                  messages=[["execution_start", {"timestamp": (end - dur) * 1000}],
-                                                                                            ["execution_success", {"timestamp": end * 1000}]]),
-                                  meta=dict())
-            return self.send(200, items)
-        if p == "/history/":
-            return self.send(200, {})
+            with LOCK:
+                return self.send(200, dict(STATE["history"]))
+        if p.startswith("/history/"):
+            pid = p.split("/", 2)[2]
+            with LOCK:
+                e = STATE["history"].get(pid)
+            return self.send(200, {pid: e} if e else {})
         if p == "/experiment/models":
             return self.send(200, [dict(name="checkpoints", folders=["models/checkpoints"], extensions=[".safetensors"]),
                                    dict(name="loras", folders=["models/loras"], extensions=[".safetensors"])])
-        m = p.rsplit("/", 1)
         if p.startswith("/experiment/models/"):
             return self.send(200, [dict(name="dreamshaperXL_v21TurboDPMSDE.safetensors", pathIndex=0, size=1, modified=0),
                                    dict(name="sd_xl_base_1.0.safetensors", pathIndex=0, size=1, modified=0)]
-                             if m[-1] == "checkpoints" else
+                             if p.endswith("/checkpoints") else
                              [dict(name="anime_linework_xl.safetensors", pathIndex=0, size=1, modified=0)])
         if p.startswith("/api/lm/") and p.endswith("/preview-url"):
-            return self.send(200, dict(success=True, preview_url="/demo/preview.png"))
+            return self.send(200, dict(success=True, preview_url="/view?filename=landscape_00001_.png"))
         if p.startswith("/view"):
-            filename = (parse_qs(urlparse(self.path).query).get("filename") or [""])[0]
-            if filename == "harbour_00003_.png":
-                return self.send(200, META_PNG, "image/png")
-            return self.send(200, RESULT, "image/jpeg")
-        if p == "/demo/preview.png":
-            return self.send(200, RESULT, "image/jpeg")
+            filename = (parse_qs(u.query).get("filename") or [""])[0]
+            return self.send(200, image(name_index(filename) % len(scenes.SCENES)), "image/png")
         if p == "/extensions":
             return self.send(200, ["easy-use", "rgthree-comfy", "comfyui-lora-manager", "KJNodes"])
         return self.send(404, dict(error="not found", path=p))
@@ -264,23 +294,47 @@ class Handler(BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length") or 0)
         raw = self.rfile.read(n)
         if p == "/upload/image":
-            # Multipart form: remember the filename the way ComfyUI's input folder does.
             name = "uploaded.png"
             marker = b'filename="'
             if marker in raw:
                 start = raw.index(marker) + len(marker)
                 name = raw[start:raw.index(b'"', start)].decode("utf-8", "replace")
-            STATE.setdefault("uploads", []).append(name)
             return self.send(200, dict(name=name, subfolder="", type="input"))
         body = json.loads(raw or b"{}")
         if p == "/prompt":
-            STATE["counter"] += 1
-            pid = f"demo-{STATE['counter']}"
-            print(f"[mock] prompt {pid}", flush=True)
-            return self.send(200, dict(prompt_id=pid, number=STATE["counter"], node_errors={}))
-        if p == "/interrupt" or p.startswith("/api/settings/") or p == "/history":
+            with LOCK:
+                STATE["number"] += 1
+                job = (STATE["number"], str(uuid.uuid4()))
+                if body.get("front"):
+                    STATE["pending"].insert(0, job)
+                else:
+                    STATE["pending"].append(job)
+                left = len(STATE["pending"]) + bool(STATE["running"])
+            emit("status", {"status": {"exec_info": {"queue_remaining": left}}})
+            print(f"[mock] prompt #{job[0]} {job[1]}", flush=True)
+            return self.send(200, dict(prompt_id=job[1], number=job[0], node_errors={}))
+        if p == "/queue":
+            with LOCK:
+                if body.get("clear"):
+                    STATE["pending"].clear()
+                drop = set(body.get("delete") or [])
+                STATE["pending"] = [j for j in STATE["pending"] if j[1] not in drop]
+            emit("status", {"status": {"exec_info": {"queue_remaining": len(STATE["pending"])}}})
             return self.send(200, {})
-        if p.startswith("/api/userdata/"):
+        if p == "/history":
+            with LOCK:
+                if body.get("clear"):
+                    STATE["history"].clear()
+                for pid in body.get("delete") or []:
+                    STATE["history"].pop(pid, None)
+            return self.send(200, {})
+        if p.startswith("/api/settings"):
+            if p == "/api/settings":
+                SETTINGS.update(body)
+            else:
+                SETTINGS[p.rsplit("/", 1)[-1]] = body
+            return self.send(200, {})
+        if p == "/interrupt" or p.startswith("/api/userdata/"):
             return self.send(200, {})
         return self.send(404, dict(error="not found", path=p))
 
@@ -288,8 +342,13 @@ class Handler(BaseHTTPRequestHandler):
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     ap.add_argument("--port", type=int, default=8199)
-    ap.add_argument("--preview", action="store_true", help="stream simulated sampler progress + preview frames")
+    ap.add_argument("--step", type=float, default=STEP, help="seconds per simulated sampler step")
+    ap.add_argument("--settings", default="{}", help="JSON object merged into /api/settings (palette, Comfy-GNOME keys…)")
     a = ap.parse_args()
-    PREVIEW = a.preview
-    print(f"mock ComfyUI on http://127.0.0.1:{a.port}" + (" (preview simulation)" if PREVIEW else ""), flush=True)
+    STEP = a.step
+    SETTINGS.update(json.loads(a.settings))
+    threading.Thread(target=worker, daemon=True).start()
+    # Render the scenes up front so the first Run and the history thumbnails don't wait.
+    threading.Thread(target=lambda: [image(k) for k in range(len(scenes.SCENES))], daemon=True).start()
+    print(f"mock ComfyUI on http://127.0.0.1:{a.port}", flush=True)
     ThreadingHTTPServer(("127.0.0.1", a.port), Handler).serve_forever()

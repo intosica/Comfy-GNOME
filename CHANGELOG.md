@@ -6,6 +6,20 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.19] - 2026-12-16
+
+### Added
+- Settings → Comfy-GNOME → Queue & batch: swap the All/Completed tab order, newest-first live queue, batch arrows "Step by N" / "Odd" modes, and an optional top-bar batch-mode button.
+- Queue sidebar header redesigned: Clear queue and the pending count form one joined pill, exactly as wide as the Completed | All tabs below it. The count is a number-only segment (no "queued" word); settings put it left or right of Clear queue or hide it, and put the reload button right or left of the pill or out at the sidebar edge (the pill then spans the full tab width).
+- Selecting a node highlights its wires.
+
+### Fixed
+- Large batches no longer bog the UI down: queue refreshes are debounced (150 ms) so bursts of WS events cost one `/queue` fetch and rebuild, the live list renders at most 50 rows plus a "+N more pending" row, and the in-memory history stays capped at 100 like the initial load.
+
+### Docs
+- New screenshot protocol `tools/demo/shoot.py`: each README image comes from a fresh private X display, a throwaway HOME and the mock backend, which now simulates whole generations — Run queues a job, the KSampler streams noisy-to-clean previews, the result lands in the queue — using procedural landscapes (`tools/demo/scenes.py`) and a hand-made SDXL workflow. Theme gallery in the README (Light, Nord, Solarized, Color Hunt, Arc + minimap).
+- Old development screenshots and local notes removed from the repository.
+
 ## [0.2.0-beta.18] - 2026-12-14
 
 ### Added

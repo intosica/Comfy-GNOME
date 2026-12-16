@@ -12,3 +12,11 @@ __pycache__/
 
 # Per-session agent handoffs (local only)
 /AGENT-HANDOFF-*.md
+
+# Local notes: real paths, workflow names and machine details — never published
+/AGENT-HANDOFF.md
+/ROADMAP.md
+/GAP-ANALYSIS.md
+/MiniMax-H3-HD-benchmark.md
+/docs/research/
+/lab/

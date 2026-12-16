@@ -11,7 +11,7 @@ mkdir -p /tmp/demo-config/comfy-gnome /tmp/demo-cache .shots
 printf '[launch]\nscript=\ncomfy_dir=\nargs=\nhost=127.0.0.1\nport=8198\nsuppress_browser=true\n' > /tmp/demo-config/comfy-gnome/launch.ini
 Xvfb :96 -screen 0 1280x800x24 >/dev/null 2>&1 &
 sleep 1
-python3 tools/demo/mock_backend.py --port 8198 --preview >/tmp/mock.log 2>&1 &
+python3 tools/demo/mock_backend.py --port 8198 >/tmp/mock.log 2>&1 &
 sleep 1
 # Dark mode (ADW_DEBUG_COLOR_SCHEME: without a session bus there is no settings portal, so the app would be light).
 # A private D-Bus-less run: otherwise a running instance (the user's) swallows this one via

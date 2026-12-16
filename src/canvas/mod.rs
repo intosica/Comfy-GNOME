@@ -2135,6 +2135,24 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             }
             cr.stroke().ok();
         }
+        // Wires of selected nodes: white halo, then the type colour on top.
+        if !s.sel.is_empty() {
+            for l in &s.links {
+                if !(s.sel.contains(&s.nodes[l.from].id) || s.nodes.get(l.to).is_some_and(|n| s.sel.contains(&n.id))) {
+                    continue;
+                }
+                let Some((pts, _)) = s.wire(l) else { continue };
+                let c = type_color(s.nodes[l.from].outputs.get(l.from_slot).map(|s| s.ty.as_str()).unwrap_or_default());
+                for (w, col, al) in [(7.0, 0xffffff, 0.9), (3.5, c, 1.0)] {
+                    rgba(cr, col, al);
+                    cr.set_line_width(w);
+                    for p in pts.windows(2) {
+                        link_path(cr, s.link_mode, p[0], p[1]);
+                    }
+                    cr.stroke().ok();
+                }
+            }
+        }
         for &((x, y), c) in &dots {
             cr.arc(x, y, REROUTE_R * 0.8, 0.0, std::f64::consts::TAU);
             rgb(cr, c);

@@ -6,7 +6,7 @@
 
 <p align="center">A native GTK4 / libadwaita frontend for <a href="https://github.com/comfyanonymous/ComfyUI">ComfyUI</a>, written in Rust.</p>
 
-<p align="center"><b>0.2.0-beta.18</b> — beta: fixes and features land fast, saved workflows stay compatible.
+<p align="center"><b>0.2.0-beta.19</b> — beta: fixes and features land fast, saved workflows stay compatible.
 See <a href="CHANGELOG.md">CHANGELOG.md</a>.</p>
 
 <p align="center"><img src="docs/screenshots/graph.png" alt="Comfy-GNOME editing a workflow"></p>
@@ -47,8 +47,10 @@ the backend's `userdata` folder.
   editable), a uniform thumbnail grid with a size slider, Ctrl+click / Ctrl+drag multi-select, drop a picture on
   the canvas (a ComfyUI image opens its embedded workflow, anything else becomes a preloaded Load Image node),
   right-click to show the file in your file manager or move the selection to the Trash.
-- **Queue** — day-grouped finished runs with durations and thumbnails, All/Completed filter, clear queue, and any
-  pending, running or finished job opens its workflow in a new tab.
+- **Queue** — day-grouped finished runs with durations and thumbnails, All/Completed filter, and any pending,
+  running or finished job opens its workflow in a new tab. Clear queue and the pending count share one pill as wide
+  as the tabs below; Settings move the count left/right of it (or hide it) and the reload button beside it or out to
+  the sidebar edge. Batch arrows can step by N or by odd numbers.
 - **Video, audio and animations** — mp4/webm/mkv/mp3/wav/flac… outputs play in the lightbox (GStreamer) and the media browser; gif/webp animate. Lightbox buttons: **Compare** (before/after slider), **Crop**, **Paint** (save, or send to the workflow as a Load Image).
 - **Images** — previews on nodes and in the log pane, full-size lightbox with ←/→ stepping over a job's images,
   and LoRA Manager in an in-app window (no host browser) — drop an image from the file manager or the queue onto
@@ -116,6 +118,21 @@ so a frame rate below the display's refresh shows where the rest of the time goe
 
 <p align="center"><img src="docs/screenshots/queue.png" alt="Queue sidebar with finished runs"></p>
 
+### Themes
+
+The frontend's palettes, an optional themed sidebar, and any [colorhunt.co](https://colorhunt.co/) palette:
+
+<table>
+<tr>
+<td><img src="docs/screenshots/theme-light.png" alt="Light palette"><br><sub>Light</sub></td>
+<td><img src="docs/screenshots/theme-nord.png" alt="Nord palette with themed sidebar"><br><sub>Nord + themed sidebar</sub></td>
+</tr>
+<tr>
+<td><img src="docs/screenshots/theme-solarized.png" alt="Solarized palette with themed sidebar"><br><sub>Solarized + themed sidebar</sub></td>
+<td><img src="docs/screenshots/theme-colorhunt.png" alt="Color Hunt palette 222831 393E46 00ADB5 EEEEEE"><br><sub>Color Hunt <code>222831-393E46-00ADB5-EEEEEE</code></sub></td>
+</tr>
+</table>
+
 ## Requirements
 
 - Linux, Wayland or X11 (GTK picks the native backend; `GDK_BACKEND=x11` forces XWayland)
@@ -180,11 +197,12 @@ tools/demo/            mock ComfyUI backend used for the screenshots and UI work
 `docs/ARCHITECTURE.md` has the design notes and the coordinate/geometry maths; `docs/TRANSLATION-NOTES.md`
 lists what was adapted from Helvum and ComfyUI_frontend.
 
-The screenshots above are taken in **dark mode** from the mock backend in `tools/demo` (`tools/demo/start.sh` starts a
-fake ComfyUI on port 8198 plus an Xvfb display, and launches the app with `ADW_DEBUG_COLOR_SCHEME=prefer-dark`), so
-nothing here needs model weights. The graph shown is `tools/demo/workflow.json`, the workflow embedded in a real
-`ComfyUI_00004.png` (Anima: UNETLoader, CLIPLoader, VAELoader, KSampler, SaveImageAdvanced). The simulated result — on
-the KSampler node, in the Preview pane and in the queue thumbnails — is that same image, downsized to `tools/demo/result.jpg`.
+Every screenshot here comes from `tools/demo/shoot.py` (`cargo build --release && python3 tools/demo/shoot.py`):
+each shot starts a private Xvfb display, a throwaway HOME and the mock ComfyUI in `tools/demo/mock_backend.py`, so no
+model weights, real outputs or personal settings are involved. The mock simulates generations — Run queues a job, the
+KSampler streams noisy-to-clean previews, the result lands in the queue — and its pictures are procedural landscapes
+from `tools/demo/scenes.py`. The graph is the hand-made SDXL workflow in `tools/demo/workflow.json`.
+`tools/demo/start.sh` leaves the same stack running on display :96 for manual UI work.
 
 ## Versioning
 
