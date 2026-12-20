@@ -133,8 +133,8 @@ def history_entry(pid, number, images, start, end):
                 outputs={"469": dict(images=[dict(filename=f"landscape_{i:05d}_.png", subfolder="", type="output")
                                              for i in images])},
                 status=dict(status_str="success", completed=True,
-                            messages=[["execution_start", {"prompt_id": pid, "timestamp": start * 1000}],
-                                      ["execution_success", {"prompt_id": pid, "timestamp": end * 1000}]]),
+                            messages=[["execution_start", {"prompt_id": pid, "timestamp": int(start * 1000)}],
+                                      ["execution_success", {"prompt_id": pid, "timestamp": int(end * 1000)}]]),
                 meta={})
 
 

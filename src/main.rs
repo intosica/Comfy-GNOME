@@ -53,6 +53,14 @@ fn main() -> adw::glib::ExitCode {
         }
         return adw::glib::ExitCode::SUCCESS;
     }
+    let auto = match parse_cli() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("comfy-gnome: {e}\n{CLI_HELP}");
+            return adw::glib::ExitCode::FAILURE;
+        }
+    };
+    AUTO.with(|a| *a.borrow_mut() = auto);
     if !backend::claim_ui() {
         eprintln!("comfy-gnome: another instance is already running");
         return adw::glib::ExitCode::SUCCESS;
@@ -60,7 +68,101 @@ fn main() -> adw::glib::ExitCode {
     let app = adw::Application::builder().application_id(APP_ID).build();
     app.connect_startup(|_| match_system_look());
     app.connect_activate(build_window);
-    app.run()
+    // Our flags are parsed above; GApplication would reject them as unknown options.
+    app.run_with_args(&std::env::args().take(1).collect::<Vec<_>>())
+}
+
+const CLI_HELP: &str = "\
+Usage: comfy-gnome [OPTION…]
+Without options the splash screen asks what to do. For agents and scripts:
+  --launch              start the backend with the splash's saved settings (same as \"Launch ComfyUI\")
+  --connect             skip the splash, connect to an already-running backend (same as \"Skip\")
+  --script PATH         launch script to run (implies --launch)
+  --comfy-dir PATH      ComfyUI folder to run main.py from (implies --launch)
+  --args \"ARGS\"         extra backend arguments, shell-quoted (with --launch)
+  --host HOST           backend host (default 127.0.0.1)
+  --port N              backend port (default 8188)
+  --restart-backend     relaunch the running UI's backend, keep the UI
+Overrides apply to this run only; the splash's saved settings are not changed.";
+
+/// What the command line asked for: `None` = show the splash.
+#[derive(Default)]
+struct Auto {
+    launch: bool,
+    connect: bool,
+    script: Option<std::path::PathBuf>,
+    comfy_dir: Option<std::path::PathBuf>,
+    args: Option<String>,
+    host: Option<String>,
+    port: Option<u16>,
+}
+
+fn parse_cli() -> Result<Option<Auto>, String> {
+    let mut a = Auto::default();
+    let mut it = std::env::args().skip(1);
+    let mut any = false;
+    while let Some(k) = it.next() {
+        let (k, inline) = match k.split_once('=') {
+            Some((k, v)) if k.starts_with("--") => (k.to_owned(), Some(v.to_owned())),
+            _ => (k, None),
+        };
+        let mut val = || inline.clone().or_else(|| it.next()).ok_or(format!("{k} needs a value"));
+        match k.as_str() {
+            "-h" | "--help" => {
+                println!("{CLI_HELP}");
+                std::process::exit(0);
+            }
+            "--launch" => a.launch = true,
+            "--connect" | "--skip" => a.connect = true,
+            "--script" => a.script = Some(val()?.into()),
+            "--comfy-dir" => a.comfy_dir = Some(val()?.into()),
+            "--args" => a.args = Some(val()?),
+            "--host" => a.host = Some(val()?),
+            "--port" => a.port = Some(val()?.parse().map_err(|_| "--port needs a number".to_string())?),
+            _ => return Err(format!("unknown option {k}")),
+        }
+        any = true;
+    }
+    if a.launch && a.connect {
+        return Err("--launch and --connect exclude each other".into());
+    }
+    if a.script.is_some() || a.comfy_dir.is_some() {
+        a.launch = !a.connect;
+    }
+    if any && !a.launch && !a.connect {
+        a.connect = true; // only --host/--port given: connect there
+    }
+    Ok(any.then_some(a))
+}
+
+/// Saved splash settings with the command line's overrides; `None` when the splash should show.
+fn cli_config() -> Option<backend::LaunchConfig> {
+    let a = AUTO.with(|a| a.borrow_mut().take())?;
+    let mut c = backend::LaunchConfig::load();
+    if let Some(d) = a.comfy_dir {
+        c.comfy_dir = Some(d);
+        c.script = None; // an explicit folder wins over the saved script…
+    }
+    if let Some(s) = a.script {
+        c.script = Some(s); // …unless a script is given too (it always has priority)
+    }
+    if let Some(v) = a.args {
+        c.args = v;
+    }
+    if let Some(v) = a.host {
+        c.host = v;
+    }
+    if let Some(v) = a.port {
+        c.port = v;
+    }
+    if a.connect {
+        c.script = None;
+        c.comfy_dir = None;
+        c.args.clear();
+    } else if c.script.is_none() && c.comfy_dir.is_none() {
+        eprintln!("comfy-gnome: --launch: no launch script or ComfyUI folder saved; pass --script or --comfy-dir");
+    }
+    Some(c)
 }
 
 /// The Flatpak runtime ships a newer libadwaita (other palette) and has no host fonts, so the same
@@ -95,6 +197,7 @@ thread_local! {
     /// which reads as "the app only opens Settings". Activation now always raises the workspace.
     static MAIN: std::cell::RefCell<Option<adw::gtk::glib::WeakRef<adw::ApplicationWindow>>> = const { std::cell::RefCell::new(None) };
     static WS: std::cell::RefCell<Option<workspace::Workspace>> = const { std::cell::RefCell::new(None) };
+    static AUTO: std::cell::RefCell<Option<Auto>> = const { std::cell::RefCell::new(None) };
 }
 
 fn build_window(app: &adw::Application) {
@@ -175,13 +278,19 @@ fn build_window(app: &adw::Application) {
         app.add_action(&act);
     }
 
-    let stack_c = stack.clone();
-    let splash = splash::build(&window, move |cfg| {
-        stack_c.set_visible_child_name("workspace");
+    if let Some(cfg) = cli_config() {
+        // --launch / --connect: straight to the workspace, as if the splash button was pressed.
+        stack.set_visible_child_name("workspace");
         ws.start(cfg);
-    });
-    stack.add_named(&splash, Some("splash"));
-    stack.set_visible_child_name("splash");
+    } else {
+        let stack_c = stack.clone();
+        let splash = splash::build(&window, move |cfg| {
+            stack_c.set_visible_child_name("workspace");
+            ws.start(cfg);
+        });
+        stack.add_named(&splash, Some("splash"));
+        stack.set_visible_child_name("splash");
+    }
     MAIN.with(|m| *m.borrow_mut() = Some(window.downgrade()));
     window.present();
 }

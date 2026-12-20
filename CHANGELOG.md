@@ -6,6 +6,20 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.20] - 2026-12-20
+
+### Added
+- Command-line launch for scripts and agents, skipping the splash: `--launch` (same as "Launch ComfyUI" with the saved settings), `--connect` (same as "Skip"), and per-run overrides `--script`, `--comfy-dir`, `--args`, `--host`, `--port` (saved settings untouched). `comfy-gnome --help` lists them; works through `launch-system.sh` too.
+- Double-click a group's title to rename it in place, like nodes.
+- Batch count: hold Shift on the −/+ buttons, or press Shift+Up/Down, to move by exactly 1 whatever the arrow mode; right-click the count to pick Double / halve, Step by 1, Step by 2 or Odd.
+- Finished queue entries show their date and time in small text under the duration.
+
+### Fixed
+- Ctrl+click adds/removes nodes from the selection, like Shift+click.
+- Jobs queued by other clients (MCP servers, scripts, ComfyChair) now also land in Completed when they finish, not only while pending/running.
+- The queue counter includes the running job.
+- Re-rendering a node (e.g. LoRA Manager strength arrows) no longer drops it behind overlapping nodes, which hid its in-node widgets until it was reselected.
+
 ## [0.2.0-beta.19] - 2026-12-16
 
 ### Added

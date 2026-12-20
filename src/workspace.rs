@@ -32,6 +32,9 @@ pub struct Workspace {
     queue_list: gtk::ListBox,
     /// Serialised last `/queue` + `/history` snapshot — skip rebuilding identical lists.
     queue_key: Rc<RefCell<String>>,
+    /// Prompt ids live in the last /queue snapshot: one that drops out finished, even if another
+    /// client (MCP, scripts, ComfyChair) queued it and we never got its per-client WS events.
+    live_ids: Rc<RefCell<Vec<String>>>,
     /// A `/queue` fetch is already scheduled — WS event bursts coalesce into one.
     queue_due: Rc<std::cell::Cell<bool>>,
     /// Queue row a Shift+click range starts from (prompt id of the last plain / Ctrl click).
@@ -746,10 +749,26 @@ impl Workspace {
             let v = c.value();
             if v.fract() != 0.0 {
                 let prev = v.round();
-                c.set_value(settings::batch_step(prev, v > prev).clamp(1.0, 100.0));
+                // Shift + arrow (click or key): always ±1, whatever the arrow mode.
+                let next = if tabmenu::shift_down() { prev + if v > prev { 1.0 } else { -1.0 } } else { settings::batch_step(prev, v > prev) };
+                c.set_value(next.clamp(1.0, 100.0));
             }
         });
-        count.set_tooltip_text(Some("Batch count — copies of this prompt queued per Run"));
+        {
+            // GTK binds Up/Down only without modifiers: Shift+Up/Down = ±1 here.
+            let k = gtk::EventControllerKey::new();
+            k.set_propagation_phase(gtk::PropagationPhase::Capture);
+            let c = count.clone();
+            k.connect_key_pressed(move |_, key, _, m| {
+                let d = match key { gtk::gdk::Key::Up | gtk::gdk::Key::KP_Up => 1.0, gtk::gdk::Key::Down | gtk::gdk::Key::KP_Down => -1.0, _ => return glib::Propagation::Proceed };
+                if !m.contains(gtk::gdk::ModifierType::SHIFT_MASK) { return glib::Propagation::Proceed }
+                c.update();
+                c.set_value((c.value().round() + d).clamp(1.0, 100.0));
+                glib::Propagation::Stop
+            });
+            count.add_controller(k);
+        }
+        count.set_tooltip_text(Some("Batch count — copies of this prompt queued per Run\nShift+arrow: ±1 · Right-click: arrow mode"));
         let lora = gtk::Button::builder().icon_name("cg-application-x-addon-symbolic").tooltip_text("LoRA Manager").build();
         header.pack_start(&toggle);
         let head_gap = gtk::Box::builder().width_request(40).visible(false).build();
@@ -1025,6 +1044,7 @@ impl Workspace {
             back,
             queue_list,
             queue_key: Rc::default(),
+            live_ids: Rc::default(),
             queue_due: Rc::default(),
             q_anchor: Rc::default(),
             history: Rc::default(),
@@ -1136,6 +1156,23 @@ impl Workspace {
                     c.reset_view();
                 }
             });
+            // Right-click the batch count: pick the arrow mode (same settings as the batch button).
+            let me = ws.clone();
+            let rc = gtk::GestureClick::builder().button(3).propagation_phase(gtk::PropagationPhase::Capture).build();
+            rc.connect_pressed(move |g, _, x, y| {
+                g.set_state(gtk::EventSequenceState::Claimed);
+                let (mode, n) = settings::batch_mode();
+                let entries = [("double", 1.0, "Double / halve"), ("step", 1.0, "Step by 1"), ("step", 2.0, "Step by 2"), ("odd", 1.0, "Odd (1, 3, 5…)")]
+                    .into_iter()
+                    .map(|(m, by, label)| {
+                        let on = mode == m && (m != "step" || n == by);
+                        let me2 = me.clone();
+                        item_i(if on { "cg-lucide-check-symbolic" } else { "" }, label, true, move || me2.set_batch(m, by))
+                    })
+                    .collect();
+                me.show_menu(&me.count, x, y, entries);
+            });
+            ws.count.add_controller(rc);
             // Popover is rebuilt on every open, so it always shows the current setting.
             let me = ws.clone();
             batch_btn.set_create_popup_func(move |b| {
@@ -1781,6 +1818,11 @@ impl Workspace {
     }
 
     fn set_queue(&self, q: api::Queue) {
+        let now: Vec<String> = q.running.iter().chain(&q.pending).map(|i| i.prompt_id.clone()).collect();
+        let gone: Vec<String> = self.live_ids.replace(now.clone()).into_iter().filter(|id| !now.contains(id)).collect();
+        for id in gone.into_iter().filter(|id| !self.history.borrow().iter().any(|r| &r.prompt_id == id)) {
+            self.note_finished(Some(id));
+        }
         let done_only = self.queue_done.get();
         let hist = self.history.borrow();
         let key = format!("{q:?}|{done_only}|{}", hist.len());
@@ -1793,7 +1835,8 @@ impl Workspace {
             self.queue_list.remove(&row);
         }
         self.q_clear.set_sensitive(!q.pending.is_empty());
-        self.q_count.set_label(&q.pending.len().to_string());
+        // Running job counts too: "1" while one renders, not "0".
+        self.q_count.set_label(&(q.running.len() + q.pending.len()).to_string());
         let busy = !q.running.is_empty();
         self.stop_btn.set_sensitive(busy);
         self.interrupt_btn.set_sensitive(busy);
@@ -1923,15 +1966,18 @@ impl Workspace {
                 Some(s) => format!("{s:.2}s"),
                 None => "finished".to_string(),
             };
-            let count = match run.images.len() {
+            let mut count = match run.images.len() {
                 0 | 1 => dur,
                 n => format!("{dur} · {n} images"),
             };
+            if let Some(t) = run.finished.and_then(|ms| glib::DateTime::from_unix_local(ms / 1000).ok()).and_then(|d| d.format("%-d %b %Y · %H:%M:%S").ok()) {
+                count = format!("{count}\n<small>{t}</small>");
+            }
             let row = adw::ActionRow::builder()
                 .title(first.map_or_else(|| format!("Job {}", &run.prompt_id[..run.prompt_id.len().min(8)]), |f| f.filename.clone()))
                 .subtitle(count)
                 .title_lines(1)
-                .subtitle_lines(1)
+                .subtitle_lines(2)
                 .activatable(true)
                 .tooltip_text(if first.is_some() { "Open at full size" } else { "Open workflow in a new tab" })
                 .build();
@@ -3008,6 +3054,13 @@ impl Workspace {
             canvas.connect_rename(move |id, t| {
                 if let Some(d) = weak.upgrade() {
                     me.set_title(&d, id, t);
+                }
+            });
+            let me = self.clone();
+            let weak = Rc::downgrade(&doc);
+            canvas.connect_group_rename(move |gi, t| {
+                if let Some(d) = weak.upgrade() {
+                    me.rename_group(&d, gi, t);
                 }
             });
             // Right click: node / group / canvas menu.

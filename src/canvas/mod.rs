@@ -628,6 +628,7 @@ pub struct Canvas {
     on_link_menu: Rc<RefCell<Option<Box<dyn Fn(&str, usize, bool, &str, (f64, f64))>>>>,
     /// Title double-clicked and edited in place: (node id, new title).
     on_rename: Rc<RefCell<Option<Box<dyn Fn(&str, String)>>>>,
+    on_group_rename: Rc<RefCell<Option<Box<dyn Fn(usize, String)>>>>,
     /// A graph was set before the widget had a size: fit as soon as it does.
     pending_fit: Rc<Cell<bool>>,
     /// REST base for prompt autocomplete (set by the workspace once connected).
@@ -646,6 +647,7 @@ impl Canvas {
             on_widget: Rc::default(),
             on_link_menu: Rc::default(),
             on_rename: Rc::default(),
+            on_group_rename: Rc::default(),
             pending_fit: Rc::default(),
             api_base: Rc::default(),
         };
@@ -665,7 +667,14 @@ impl Canvas {
     /// Replace the whole scene and fit it into view.
     pub fn set_graph(&self, nodes: Vec<Node>, links: Vec<Link>, groups: Vec<Group>) {
         let mut s = self.state.borrow_mut();
-        s.order = (0..nodes.len()).collect();
+        // Keep the stacking order across re-renders (a LoRA strength click re-renders the scene):
+        // resetting it to file order dropped the node you were using behind its neighbours,
+        // which then hid its DOM widgets and swallowed clicks until it was raised again.
+        let rank: HashMap<&str, usize> = s.order.iter().enumerate().map(|(k, &i)| (s.nodes[i].id.as_str(), k)).collect();
+        let mut order: Vec<usize> = (0..nodes.len()).collect();
+        order.sort_by_key(|&i| rank.get(nodes[i].id.as_str()).copied().unwrap_or(usize::MAX));
+        drop(rank);
+        s.order = order;
         let mut nodes = nodes;
         nodes.iter_mut().for_each(Node::relayout);
         s.nodes = nodes;
@@ -751,6 +760,10 @@ impl Canvas {
     }
 
     /// Double-click on a node's title text: rename it in place (Enter saves, clicking off cancels).
+    pub fn connect_group_rename(&self, f: impl Fn(usize, String) + 'static) {
+        *self.on_group_rename.borrow_mut() = Some(Box::new(f));
+    }
+
     pub fn connect_rename(&self, f: impl Fn(&str, String) + 'static) {
         *self.on_rename.borrow_mut() = Some(Box::new(f));
     }
@@ -1307,6 +1320,7 @@ impl Canvas {
         // Double-click: activate (open subgraph).
         let click = gtk::GestureClick::builder().button(gdk::BUTTON_PRIMARY).build();
         let (st, cb, rn, area) = (self.state.clone(), self.on_activate.clone(), self.on_rename.clone(), self.area.clone());
+        let grn = self.on_group_rename.clone();
         click.connect_pressed(move |_, n, x, y| {
             if n != 2 {
                 return;
@@ -1326,6 +1340,21 @@ impl Canvas {
                     widgets::edit_title(&area, r, &title, move |t| {
                         if let Some(f) = rn.borrow().as_ref() {
                             f(&id, t);
+                        }
+                    });
+                    return;
+                }
+                // Group title bar (no node on top): rename in place, like node titles.
+                if let Some(gi) = hit.is_none().then(|| s.hit_group(c)).flatten() {
+                    let g = &s.groups[gi];
+                    let hh = 34.0f64.max(26.0 / s.view.zoom);
+                    let (a, b) = (s.view.to_screen((g.rect[0], g.rect[1])), s.view.to_screen((g.rect[0] + g.rect[2], g.rect[1] + hh)));
+                    let r = [a.0 as i32, a.1 as i32, (b.0 - a.0) as i32, (b.1 - a.1) as i32];
+                    let (title, grn) = (g.title.clone(), grn.clone());
+                    drop(s);
+                    widgets::edit_title(&area, r, &title, move |t| {
+                        if let Some(f) = grn.borrow().as_ref() {
+                            f(gi, t);
                         }
                     });
                     return;
@@ -1562,7 +1591,7 @@ impl Canvas {
                     let idx = s.order.remove(oi);
                     s.order.push(idx); // raise to top
                     let id = s.nodes[idx].id.clone();
-                    if !shift {
+                    if !shift && !ctrl {
                         if let Some((wi, zone)) = s.widget_hit(idx, c).filter(|(wi, _)| !s.widget_disabled(idx, *wi)) {
                             if !s.sel.contains(&id) {
                                 s.sel.clear();
@@ -1575,8 +1604,8 @@ impl Canvas {
                             return;
                         }
                     }
-                    if shift {
-                        // Shift toggles membership; a node that just left the selection
+                    if shift || ctrl {
+                        // Shift/Ctrl toggle membership; a node that just left the selection
                         // is not dragged.
                         if !s.sel.insert(id.clone()) {
                             s.sel.remove(&id);
