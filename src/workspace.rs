@@ -49,6 +49,8 @@ pub struct Workspace {
     queue_ui: Rc<dyn Fn()>,
     /// Queue-row thumbnails, keyed by `/view` query.
     thumbs: Rc<RefCell<std::collections::HashMap<String, gtk::gdk::Texture>>>,
+    /// Thumbnail keys with a fetch in flight (the list rebuilds on every status event).
+    thumb_busy: Rc<RefCell<std::collections::HashSet<String>>>,
     /// Images the Preview tab is showing (caption, `/view` query) — what a click enlarges.
     preview_items: Rc<RefCell<Vec<(String, String)>>>,
     monitor: gtk::Label,
@@ -79,6 +81,12 @@ pub struct Workspace {
     online: Rc<std::cell::Cell<bool>>,
     /// `pysssss.SnapToGrid` + `Comfy.SnapToGrid.GridSize`, mirrored onto every canvas.
     snap: Rc<RefCell<(bool, f64)>>,
+    /// When the graph was last replaced wholesale (undo/redo, open): extension hooks that
+    /// answer it belong to that state, not to a new undo step that would wipe redo.
+    settle: Rc<std::cell::Cell<Option<std::time::Instant>>>,
+    /// Last value-widget edit (tab+node+widget, when): repeats within a second fold into
+    /// one undo step (spin-button clicks, arrow steps, panel spinners).
+    last_edit: Rc<RefCell<Option<(String, std::time::Instant)>>>,
     /// ComfyUI install folder — the MTB panel browses `<it>/input` and `<it>/output`.
     root_dir: Rc<RefCell<Option<std::path::PathBuf>>>,
     /// The MTB panel, once built (it owns its own state).
@@ -1053,6 +1061,7 @@ impl Workspace {
             q_count: q_count.clone(),
             queue_ui,
             thumbs: Rc::default(),
+            thumb_busy: Rc::default(),
             preview_items: Rc::default(),
             monitor,
             monitor_detail: mon_detail.clone(),
@@ -1072,6 +1081,8 @@ impl Workspace {
             temp_seq: Rc::default(),
             online: Rc::default(),
             snap: Rc::default(),
+            settle: Rc::default(),
+            last_edit: Rc::default(),
             root_dir: Rc::default(),
             media: Rc::default(),
             collapse: collapse.clone(),
@@ -1446,6 +1457,10 @@ impl Workspace {
                 keys.add_shortcut(gtk::Shortcut::new(
                     gtk::ShortcutTrigger::parse_string(trigger),
                     Some(gtk::CallbackAction::new(move |_, _| {
+                        if std::env::var_os("CG_UNDO_DEBUG").is_some() {
+                            let f = me.root.root().and_downcast::<gtk::Window>().and_then(|w| gtk::prelude::GtkWindowExt::focus(&w));
+                            eprintln!("[undo] key redo={redo} focus={:?}", f.map(|f| f.type_().name()));
+                        }
                         if me.typing() {
                             return gtk::glib::Propagation::Proceed;
                         }
@@ -1478,6 +1493,33 @@ impl Workspace {
 
     /// Convert the open workflow to an API prompt and queue it.
     /// `front`: queue ahead of everything pending (frontend: shift+Run / Ctrl+Shift+Enter).
+    /// Agents / scripts (`gapplication action … queue-file "'/path'"`, `comfy-gnome --queue PATH`):
+    /// open a workflow JSON or a PNG with embedded workflow in a temporary tab and queue it once
+    /// from this app, so the user sees the job, its live previews and its outputs here.
+    pub fn queue_file(&self, path: &str) {
+        let p = std::path::Path::new(path);
+        let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "queued".into());
+        let parsed = std::fs::read(p).map_err(|e| e.to_string()).and_then(|b| {
+            let text = if crate::pngmeta::is_png(&b) {
+                crate::pngmeta::workflow(&b).ok_or_else(|| "PNG has no workflow metadata".to_owned())?
+            } else {
+                String::from_utf8_lossy(&b).into_owned()
+            };
+            let v: Value = serde_json::from_str(&text).map_err(|e| e.to_string())?;
+            workflow::Workflow::from_json(v)
+        });
+        match parsed {
+            Ok(wf) => {
+                self.open_temp(&name, wf);
+                let n = self.count.value();
+                self.count.set_value(1.0); // exactly one job per file, whatever the spin says
+                self.queue_prompt(false);
+                self.count.set_value(n);
+            }
+            Err(e) => self.append_log(&format!("[queue-file] {path}: {e}")),
+        }
+    }
+
     fn queue_prompt(&self, front: bool) {
         self.queue_prompt_to(front, None);
     }
@@ -1730,11 +1772,15 @@ impl Workspace {
         self.sync_doc(doc);
         let mut d = doc.borrow_mut();
         let now = snapshot(&d.wf);
-        if now == d.snap {
-            return;
+        if same_json(&now, &d.snap) {
+            return; // also 300 vs 300.0: rendering re-stores sizes as floats, not an edit
+        }
+        if std::env::var_os("CG_UNDO_DEBUG").is_some() {
+            eprintln!("[undo] step: {}", undo_diff(&d.snap, &now));
         }
         let prev = std::mem::replace(&mut d.snap, now);
         drop(d);
+        self.last_edit.take();
         self.mirror(doc);
         let mut d = doc.borrow_mut();
         d.undo.push(prev);
@@ -1773,6 +1819,22 @@ impl Workspace {
         }
         crate::implant::forget(); // a whole other graph: reload rather than replay
         self.refresh_doc(&doc);
+        self.rebase(&doc);
+    }
+
+    /// Take the canvas' view of the model as the baseline without recording a step.
+    /// Rendering normalises a few things (node sizes, outputs fitted to subgraphs …);
+    /// counting those as an edit made the next checkpoint after an undo a phantom step
+    /// that also cleared the redo stack.
+    fn rebase(&self, doc: &DocRef) {
+        self.sync_doc(doc);
+        let mut d = doc.borrow_mut();
+        d.snap = snapshot(&d.wf);
+        self.settle.set(Some(std::time::Instant::now()));
+    }
+
+    fn settling(&self) -> bool {
+        self.settle.get().is_some_and(|t| t.elapsed() < Duration::from_millis(1500))
     }
 
     fn save_active(&self) {
@@ -2001,6 +2063,18 @@ impl Workspace {
                     thumb.set_paintable(Some(t));
                 }
                 None if q.is_empty() => {}
+                // Already being fetched for an earlier rebuild of the list.
+                None if !self.thumb_busy.borrow_mut().insert(q.clone()) => {
+                    let (me, pic, key) = (self.clone(), thumb.clone(), q.clone());
+                    glib::timeout_add_local(Duration::from_millis(500), move || {
+                        if let Some(t) = me.thumbs.borrow().get(&key) {
+                            pic.set_pixel_size(44);
+                            pic.set_paintable(Some(t));
+                            return glib::ControlFlow::Break;
+                        }
+                        if me.thumb_busy.borrow().contains(&key) && pic.root().is_some() { glib::ControlFlow::Continue } else { glib::ControlFlow::Break }
+                    });
+                }
                 None => {
                     if let Some(client) = client.clone() {
                         let (me, pic, key) = (self.clone(), thumb.clone(), q.clone());
@@ -2008,11 +2082,11 @@ impl Workspace {
                         glib::spawn_future_local(async move {
                             // Videos: the first frame, like the canvas's Load Video preview.
                             let res = gio::spawn_blocking(move || {
-                                let b = client.view_query(&key)?;
-                                let b = if video { video_frame(&b).ok_or_else(|| "no ffmpeg".to_owned())? } else { b };
+                                let b = if video { video_frame_view(&client, &key)? } else { view_retry(&client, &key)? };
                                 thumb_texture(&b, 88).ok_or_else(|| "undecodable".to_owned())
                             })
                             .await;
+                            me.thumb_busy.borrow_mut().remove(&q);
                             if let Ok(Ok(t)) = res {
                                 {
                                     me.thumbs.borrow_mut().insert(q, t.clone());
@@ -2516,9 +2590,15 @@ impl Workspace {
                 video.set_file(None::<&gio::File>);
                 glib::spawn_future_local(async move {
                     // Stills decode in the worker too: a full-size render took a main-loop frame or more.
+                    let av = matches!(api::media_kind(&name), api::Kind::Video | api::Kind::Audio);
+                    let q2 = query.clone();
                     let got = gio::spawn_blocking(move || {
-                        fetch_media(client.as_ref(), &query).map(|b| {
-                            let tex = (!maybe_animated(&b)).then(|| gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&b[..])).ok()).flatten();
+                        let b = match (q2.strip_prefix("file:"), client.as_ref()) {
+                            (None, Some(c)) => view_retry(c, &q2),
+                            _ => fetch_media(client.as_ref(), &q2),
+                        };
+                        b.map(|b| {
+                            let tex = (!av && !maybe_animated(&b)).then(|| gtk::gdk::Texture::from_bytes(&glib::Bytes::from(&b[..])).ok()).flatten();
                             (b, tex)
                         })
                     });
@@ -2529,10 +2609,23 @@ impl Workspace {
                             }
                             if matches!(api::media_kind(&name), api::Kind::Video | api::Kind::Audio) {
                                 // GStreamer wants a seekable file; keep it in the cache dir.
+                                // One file per query: rewriting the path the previous clip's
+                                // pipeline still reads (same name, another subfolder or a
+                                // re-render) broke playback. Write aside, then rename in.
                                 let dir = glib::user_cache_dir().join("comfy-gnome").join("view");
-                                let path = dir.join(name.replace('/', "_"));
-                                if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&path, &bytes)) {
-                                    return caption.set_text(&format!("{name}: {e}"));
+                                let tag = {
+                                    use std::hash::{Hash, Hasher};
+                                    let mut h = std::collections::hash_map::DefaultHasher::new();
+                                    (&query, bytes.len()).hash(&mut h);
+                                    h.finish()
+                                };
+                                let path = dir.join(format!("{tag:016x}-{}", name.replace('/', "_")));
+                                if !path.exists() {
+                                    prune_view_cache(&dir);
+                                    let part = path.with_extension("part");
+                                    if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&part, &bytes)).and_then(|_| std::fs::rename(&part, &path)) {
+                                        return caption.set_text(&format!("{name}: {e}"));
+                                    }
                                 }
                                 *cur.borrow_mut() = None;
                                 tools.set_visible(false);
@@ -3114,6 +3207,7 @@ impl Workspace {
             });
         }
         self.render_doc(&doc);
+        self.rebase(&doc);
         self.tabs.set_selected_page(&page);
         self.schedule_session();
     }
@@ -3140,7 +3234,13 @@ impl Workspace {
             crate::implant::applied(key, workflow::graph_json(graph_ref(&d)));
         }
         self.render_doc(&doc);
-        self.set_dirty(&doc, true);
+        if self.settling() {
+            // The extensions re-ran on an undone/redone (or just opened) graph: their
+            // answer is part of that state.
+            self.rebase(&doc);
+        } else {
+            self.set_dirty(&doc, true);
+        }
         if std::env::var_os("CG_IMPLANT_DEBUG").is_some() {
             eprintln!("[implant] on_hooks took {:?}", t0.elapsed());
         }
@@ -3175,9 +3275,24 @@ impl Workspace {
         }
         if structural {
             self.edited(doc);
+            return;
+        }
+        let tag = format!("{:p}/{id}/{key}", Rc::as_ptr(doc));
+        let again = self.last_edit.borrow().as_ref().is_some_and(|(t, at)| *t == tag && at.elapsed() < Duration::from_secs(1));
+        if again {
+            // Same widget again: the step already on the undo stack covers this too.
+            self.sync_doc(doc);
+            {
+                let mut d = doc.borrow_mut();
+                d.snap = snapshot(&d.wf);
+                d.redo.clear();
+            }
+            self.mirror(doc);
+            self.schedule_session();
         } else {
             self.set_dirty(doc, true);
         }
+        *self.last_edit.borrow_mut() = Some((tag, std::time::Instant::now()));
     }
 
     /// Pick a local image, upload it to ComfyUI's input folder and point `widgets_values[idx]` at it.
@@ -3423,14 +3538,15 @@ impl Workspace {
             glib::spawn_future_local(async move {
                 let q = key.clone();
                 let got = gio::spawn_blocking(move || {
-                    let b = client.view_query(&q)?;
                     // Videos have no texture decoder: the node shows the clip's first frame.
                     let video = q.split('&').find_map(|p| p.strip_prefix("filename=")).is_some_and(|f| api::media_kind(f) == api::Kind::Video);
-                    if video { video_frame(&b).ok_or_else(|| "no ffmpeg / undecodable video".to_owned()) } else { Ok(b) }
+                    if video { video_frame_view(&client, &q) } else { view_retry(&client, &q) }
                 })
                 .await;
-                if let Ok(Ok(bytes)) = got {
-                    canvas.put_image(&key, &bytes);
+                match got {
+                    Ok(Ok(bytes)) => canvas.put_image(&key, &bytes),
+                    // Not cached as "loading" forever: the next render asks again.
+                    _ => canvas.forget_image(&key),
                 }
             });
         }
@@ -3588,11 +3704,17 @@ impl Workspace {
 
     /// Re-run `scene()` for every tab (after `/object_info` arrives) without
     /// losing its viewport.
+    /// Re-render every tab (new /object_info, row-shape settings). Real pending edits become
+    /// a step first; what the re-render itself normalises (node sizes grown to fit newly
+    /// known widgets …) is not an edit, so the snapshot is rebased after it.
     fn redraw_all(&self) {
-        for doc in self.docs.borrow().iter() {
+        let docs: Vec<DocRef> = self.docs.borrow().clone();
+        for doc in &docs {
+            self.checkpoint(doc);
             let view = doc.borrow().canvas.view();
             self.render_doc(doc);
             doc.borrow().canvas.set_view(view.0, view.1);
+            self.rebase(doc);
         }
     }
 
@@ -3695,11 +3817,14 @@ impl Workspace {
     }
 
     fn delete_nodes(&self, doc: &DocRef, ids: &[String]) {
+        self.checkpoint(doc); // pending canvas edits land first, so the model is current
         {
             let mut d = doc.borrow_mut();
             let g = graph_mut(&mut d);
-            g.nodes.retain(|n| !ids.contains(&n.id));
-            g.links.retain(|_, l| !ids.contains(&l.origin_id) && !ids.contains(&l.target_id));
+            let keep_all = graph_view::KEEP_ALL_LINKS.load(std::sync::atomic::Ordering::Relaxed);
+            for id in ids {
+                graph_view::delete_node_bridging(g, id, keep_all);
+            }
         }
         doc.borrow().canvas.select(&[]);
         self.edited(doc);
@@ -4475,9 +4600,7 @@ impl Workspace {
     /// `Comfy.LinkRenderMode` for every canvas, present and future.
     /// Rows changed shape (a setting that adds or drops canvas rows): rebuild every tab.
     pub fn refresh_rows(&self) {
-        for d in self.docs.borrow().iter() {
-            self.render_doc(d);
-        }
+        self.redraw_all();
     }
 
     pub fn redraw_canvases(&self) {
@@ -4596,6 +4719,7 @@ impl Workspace {
             }
             me.apply_queue_ui();
             me.d2.set_enabled(v.get("D2.ProgressPreview.Visible").and_then(Value::as_bool).unwrap_or(true));
+            graph_view::KEEP_ALL_LINKS.store(v.get("Comfy.Node.BypassAllLinksOnDelete").and_then(Value::as_bool).unwrap_or(true), std::sync::atomic::Ordering::Relaxed);
             set_minimap(v.get("Comfy.Minimap.Visible").and_then(Value::as_bool).unwrap_or(true));
             *me.preview_method.borrow_mut() = v
                 .get("Comfy.Execution.PreviewMethod")
@@ -4843,6 +4967,73 @@ fn on_button(w: &gtk::Widget, x: f64, y: f64) -> bool {
     false
 }
 
+/// `/view` with retries. While the backend swaps models (RAM full, disk busy) a request
+/// can fail or time out; a preview that failed once used to stay blank for good.
+/// JSON equality with numbers compared by value (an integer and the same float are equal).
+fn same_json(a: &Value, b: &Value) -> bool {
+    match (a, b) {
+        (Value::Number(x), Value::Number(y)) => x == y || x.as_f64() == y.as_f64(),
+        (Value::Array(x), Value::Array(y)) => x.len() == y.len() && x.iter().zip(y).all(|(p, q)| same_json(p, q)),
+        (Value::Object(x), Value::Object(y)) => x.len() == y.len() && x.iter().all(|(k, v)| y.get(k).is_some_and(|w| same_json(v, w))),
+        _ => a == b,
+    }
+}
+
+/// First differing JSON path between two snapshots (CG_UNDO_DEBUG).
+fn undo_diff(a: &Value, b: &Value) -> String {
+    fn walk(a: &Value, b: &Value, path: &mut String) -> bool {
+        match (a, b) {
+            (Value::Object(x), Value::Object(y)) => {
+                for k in x.keys().chain(y.keys()) {
+                    let n = path.len();
+                    path.push_str(&format!(".{k}"));
+                    if walk(x.get(k).unwrap_or(&Value::Null), y.get(k).unwrap_or(&Value::Null), path) { return true; }
+                    path.truncate(n);
+                }
+                false
+            }
+            (Value::Array(x), Value::Array(y)) if x.len() == y.len() => {
+                for (i, (p, q)) in x.iter().zip(y).enumerate() {
+                    let n = path.len();
+                    path.push_str(&format!("[{i}]"));
+                    if walk(p, q, path) { return true; }
+                    path.truncate(n);
+                }
+                false
+            }
+            _ => !same_json(a, b),
+        }
+    }
+    let mut p = String::new();
+    walk(a, b, &mut p);
+    let get = |v: &Value| v.pointer(&p.replace('.', "/").replace('[', "/").replace(']', "")).map(|v| v.to_string().chars().take(120).collect::<String>()).unwrap_or_default();
+    format!("{p}: {} -> {}", get(a), get(b))
+}
+
+fn view_retry(client: &api::Client, q: &str) -> Result<Vec<u8>, String> {
+    let mut last = String::new();
+    for wait in [0u64, 2, 4, 8] {
+        std::thread::sleep(Duration::from_secs(wait));
+        match client.view_query(q) {
+            Ok(b) if !b.is_empty() => return Ok(b),
+            Ok(_) => last = "empty response".into(),
+            Err(e) => last = e,
+        }
+    }
+    Err(last)
+}
+
+/// First frame of a backend video. ffmpeg reads the URL itself (it stops after one frame)
+/// rather than us downloading the whole clip into memory first; a download is the fallback.
+fn video_frame_view(client: &api::Client, q: &str) -> Result<Vec<u8>, String> {
+    let url = format!("{}/view?{q}", client.base_url());
+    if let Some(b) = video_frame_file(std::path::Path::new(&url)) {
+        return Ok(b);
+    }
+    let b = view_retry(client, q)?;
+    video_frame(&b).ok_or_else(|| "no ffmpeg / undecodable video".to_owned())
+}
+
 /// First frame of a video as PNG via the system `ffmpeg` (None when missing / not decodable).
 fn video_frame(video: &[u8]) -> Option<Vec<u8>> {
     let tmp = std::env::temp_dir().join(format!("cg-frame-{}-{}.bin", std::process::id(), video.len()));
@@ -4860,6 +5051,19 @@ pub(super) fn video_frame_file(path: &std::path::Path) -> Option<Vec<u8>> {
         .args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"])
         .output();
     out.ok().filter(|o| o.status.success() && !o.stdout.is_empty()).map(|o| o.stdout)
+}
+
+/// Keep the lightbox's video cache to the newest 24 files.
+fn prune_view_cache(dir: &std::path::Path) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    let mut files: Vec<_> = rd.flatten().filter_map(|e| Some((e.metadata().ok()?.modified().ok()?, e.path()))).collect();
+    if files.len() < 24 {
+        return;
+    }
+    files.sort();
+    for (_, p) in &files[..files.len() - 23] {
+        std::fs::remove_file(p).ok();
+    }
 }
 
 /// Bytes for a lightbox item: `file:<path>` is read from disk (media browser), anything else
@@ -4961,6 +5165,13 @@ fn strip_ansi(s: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn same_json_ignores_int_float() {
+        use serde_json::json;
+        assert!(super::same_json(&json!({"size": [300, 100]}), &json!({"size": [300.0, 100.0]})));
+        assert!(!super::same_json(&json!({"size": [300, 100]}), &json!({"size": [301.0, 100.0]})));
+    }
+
     #[test]
     fn strip_ansi() {
         assert_eq!(super::strip_ansi("\x1b[32m[INFO]\x1b[0m hi \x1b[1;31mX"), "[INFO] hi X");

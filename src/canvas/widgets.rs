@@ -903,7 +903,10 @@ fn prompt_view(text: &str) -> gtk::TextView {
         .css_classes(["prompt-editor"])
         .build();
     let buf = tv.buffer();
+    // The loaded value is not an edit: Ctrl+Z must not blank the editor.
+    buf.begin_irreversible_action();
     buf.set_text(text);
+    buf.end_irreversible_action();
     buf.place_cursor(&buf.end_iter());
     tv
 }

@@ -1258,7 +1258,8 @@ impl Canvas {
         self.area.set_draw_func(move |a, cr, w, h| {
             let s = state.borrow();
             // First: decides which rows the page covers this frame (`implant::covers`).
-            crate::implant::layout(a.upcast_ref(), dom_rows(&s, w as f64, h as f64), s.view.offset, s.view.zoom);
+            let (rows, holes) = dom_rows(&s, w as f64, h as f64);
+            crate::implant::layout(a.upcast_ref(), rows, holes, s.view.offset, s.view.zoom);
             let t = std::time::Instant::now();
             draw(cr, &s, w as f64, h as f64);
             bench::add(|p| { p.draw += bench::ms(t); });
@@ -2716,13 +2717,16 @@ thread_local! {
 /// `ComfyGNOME.ResizeSide`: resize grips on the bottom-left instead of bottom-right.
 /// Screen rects of the visible DOM-widget rows, `(node id, widget name, x, y, w, h, zoom)`
 /// (x/y screen px, w/h canvas units), for the implant page to put the real elements on.
-/// A row under a node drawn later is left out: the page draws above the whole canvas.
-fn dom_rows(s: &State, w: f64, h: f64) -> Vec<(String, String, f64, f64, f64, f64)> {
+/// Parts of a row under a node drawn later come back as holes (screen px): the page stays
+/// on and `implant::Shift` masks them out (upstream `useDomClipping`). Dropping a covered
+/// row instead switched LoRA Manager's list off as soon as any neighbour touched it.
+type DomRows = (Vec<(String, String, f64, f64, f64, f64)>, Vec<[f64; 4]>);
+fn dom_rows(s: &State, w: f64, h: f64) -> DomRows {
     let z = s.view.zoom;
     if z < 0.5 {
-        return Vec::new(); // `hideOnZoom`, like the web UI
+        return Default::default(); // `hideOnZoom`, like the web UI
     }
-    let mut out = Vec::new();
+    let (mut out, mut holes) = (Vec::new(), Vec::new());
     for (k, &i) in s.order.iter().enumerate() {
         let n = &s.nodes[i];
         if n.flat() {
@@ -2736,17 +2740,21 @@ fn dom_rows(s: &State, w: f64, h: f64) -> Vec<(String, String, f64, f64, f64, f6
             if sx > w || sy > h || sx + r[2] * z < 0.0 || sy + r[3] * z < 0.0 {
                 continue;
             }
-            let covered = s.order[k + 1..].iter().any(|&j| {
+            // ponytail: holes are one mask over the whole page, so a row drawn above the
+            // occluder that crosses another row's hole is cut there too; rare, fine.
+            for &j in &s.order[k + 1..] {
                 let o = &s.nodes[j];
-                let (ox, oy, ow, oh) = (o.pos.0, o.pos.1 - TITLE_H, o.size.0, o.body_h() + TITLE_H);
-                ox < x + r[2] && x < ox + ow && oy < y + r[3] && y < oy + oh
-            });
-            if !covered {
-                out.push((n.id.clone(), wd.label.clone(), sx, sy, r[2], r[3]));
+                let (ox, oy, ow, oh) = (o.pos.0, o.pos.1 - TITLE_H, o.size.0, if o.flat() { TITLE_H } else { o.body_h() + TITLE_H });
+                let (x1, y1, x2, y2) = (x.max(ox), y.max(oy), (x + r[2]).min(ox + ow), (y + r[3]).min(oy + oh));
+                if x1 < x2 && y1 < y2 {
+                    let (hx, hy) = s.view.to_screen((x1, y1));
+                    holes.push([hx, hy, (x2 - x1) * z, (y2 - y1) * z]);
+                }
             }
+            out.push((n.id.clone(), wd.label.clone(), sx, sy, r[2], r[3]));
         }
     }
-    out
+    (out, holes)
 }
 
 thread_local!(static HOVER_FX: std::cell::RefCell<String> = std::cell::RefCell::new("expand".into()));
@@ -2825,6 +2833,26 @@ mod tests {
         assert_eq!(s.links[0].parent, Some(r2));
         s.remove_reroute(r2);
         assert_eq!(s.links[0].parent, None);
+    }
+
+    /// A neighbour over half of a DOM row cuts a hole instead of switching the row off.
+    #[test]
+    fn dom_rows_mask_instead_of_hiding() {
+        let mut s = State::default();
+        s.view.zoom = 1.0;
+        let mut a = Node { id: "a".to_owned(), pos: (0.0, 0.0), size: (300.0, 200.0), ..Default::default() };
+        a.widgets.push(widgets::Widget::new("loras", "0", WKind::Dom(80.0), Value::Null));
+        a.relayout();
+        let b = Node { id: "b".to_owned(), pos: (150.0, 100.0), size: (300.0, 300.0), ..Default::default() };
+        s.nodes = vec![a, b];
+        s.order = vec![0, 1];
+        let (rows, holes) = dom_rows(&s, 2000.0, 2000.0);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(holes.len(), 1);
+        assert!(holes[0][0] >= 150.0 && holes[0][2] > 0.0 && holes[0][3] > 0.0);
+        s.order = vec![1, 0];
+        let (rows, holes) = dom_rows(&s, 2000.0, 2000.0);
+        assert_eq!((rows.len(), holes.len()), (1, 0));
     }
 
     #[test]

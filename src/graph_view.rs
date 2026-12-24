@@ -247,6 +247,65 @@ fn lm_store(n: &mut workflow::Node, entries: &[Value], text: Option<String>) {
     }
 }
 
+/// One LoRA row, normalised across loader kinds (Power Lora Loader, Lora Manager).
+#[derive(Clone, Debug, PartialEq)]
+pub struct LoraRow {
+    pub name: String,
+    pub strength: f64,
+    pub clip: Option<f64>,
+    pub on: bool,
+}
+
+/// The rows of a row-based LoRA loader; `None` for any other node.
+pub fn lora_rows(n: &workflow::Node) -> Option<Vec<LoraRow>> {
+    let f = |e: &Value, k: &str| e.get(k).and_then(Value::as_f64);
+    if n.ty == "Power Lora Loader (rgthree)" {
+        let a = n.widgets_values.as_array()?;
+        return Some(
+            a.iter()
+                .filter(|v| v.get("lora").is_some())
+                .map(|e| LoraRow { name: lm_name(e).to_owned(), strength: f(e, "strength").unwrap_or(1.0), clip: f(e, "strengthTwo"), on: e["on"].as_bool().unwrap_or(true) })
+                .collect(),
+        );
+    }
+    lm_indices(n)?;
+    Some(
+        lm_entries(n)
+            .iter()
+            .filter(|e| !lm_name(e).is_empty())
+            .map(|e| LoraRow { name: lm_name(e).to_owned(), strength: f(e, "strength").unwrap_or(1.0), clip: f(e, "clipStrength"), on: e["active"].as_bool().unwrap_or(true) })
+            .collect(),
+    )
+}
+
+/// Replace the rows of a row-based LoRA loader (false when `n` isn't one). Lora Manager
+/// gets its prompt tags rewritten too, so text and rows stay one truth.
+pub fn set_lora_rows(n: &mut workflow::Node, rows: &[LoraRow]) -> bool {
+    if n.ty == "Power Lora Loader (rgthree)" {
+        let Value::Array(a) = &mut n.widgets_values else { return false };
+        // Rows sit after the header; keep dividers/header/button where they are.
+        let at = a.iter().position(|v| v.get("lora").is_some()).unwrap_or_else(|| {
+            a.iter().rposition(|v| v.as_object().is_some_and(|o| !o.contains_key("lora") && !o.contains_key("type"))).filter(|&i| i > 1).unwrap_or(a.len())
+        });
+        a.retain(|v| v.get("lora").is_none());
+        let at = at.min(a.len());
+        for (k, r) in rows.iter().enumerate() {
+            a.insert(at + k, json!({"on": r.on, "lora": r.name, "strength": r.strength, "strengthTwo": r.clip}));
+        }
+        return true;
+    }
+    let Some((ti, _)) = lm_indices(n) else { return false };
+    let entries: Vec<Value> = rows
+        .iter()
+        .map(|r| json!({"name": r.name, "strength": r.strength, "clipStrength": r.clip.unwrap_or(r.strength), "active": r.on, "expanded": false}))
+        .collect();
+    // Drop every old tag, then append the new rows' tags.
+    let text = n.widgets_values.get(ti).and_then(Value::as_str).unwrap_or_default();
+    let text = lm_text_apply(&entries, &lm_text_apply(&[], text));
+    lm_store(n, &entries, Some(text));
+    true
+}
+
 /// Editable widgets for one node (empty when nothing is known about it).
 pub fn build_widgets(wf: &Workflow, graph: &Graph, n: &workflow::Node, reg: &Registry, images: &mut Vec<String>) -> Vec<Widget> {
     let shadow = |w: &mut Widget, name: &str| w.input = n.inputs.iter().position(|i| i.widget.as_deref() == Some(name));
@@ -1112,6 +1171,62 @@ fn grow_widget_slots(n: &mut Node) {
 /// Write the edited scene back into `graph` (positions + wiring), keeping link ids
 /// of untouched wires. Links touching the subgraph boundary (-10 / -20) survive,
 /// since those pseudo-nodes are not in `graph.nodes`.
+/// `Comfy.Node.BypassAllLinksOnDelete` (default true), read with the user's settings.
+pub static KEEP_ALL_LINKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(true);
+
+/// Remove node `id`, first rewiring each input's source to whatever its outputs fed, like
+/// litegraph's `deleteSelected` → `connectInputToOutput`: index-to-index first, then (when
+/// `keep_all`, setting `Comfy.Node.BypassAllLinksOnDelete`) any remaining input to the first
+/// compatible output. Deleting a LoRA loader between two MODEL sockets keeps MODEL→MODEL.
+pub fn delete_node_bridging(g: &mut Graph, id: &str, keep_all: bool) {
+    let Some(node) = g.node(id).cloned() else { return };
+    let in_link = |g: &Graph, i: usize| -> Option<workflow::Link> {
+        let lid = node.inputs.get(i)?.link?;
+        g.links.get(&lid).filter(|l| l.target_id == id && l.origin_id != id).cloned()
+    };
+    let bridge = |g: &mut Graph, out: usize, src: &workflow::Link| {
+        let outs: Vec<i64> = g.links.values().filter(|l| l.origin_id == id && l.origin_slot == out).map(|l| l.id).collect();
+        for lid in outs {
+            let Some(l) = g.links.get_mut(&lid) else { continue };
+            l.origin_id = src.origin_id.clone();
+            l.origin_slot = src.origin_slot;
+            l.ty = src.ty.clone();
+            l.parent = src.parent;
+            if let Some(o) = g.nodes.iter_mut().find(|n| n.id == src.origin_id).and_then(|n| n.outputs.get_mut(src.origin_slot)) {
+                if !o.links.contains(&lid) {
+                    o.links.push(lid);
+                }
+            }
+        }
+    };
+    for (i, inp) in node.inputs.iter().enumerate() {
+        let Some(o) = node.outputs.get(i) else { continue };
+        if !canvas::compatible(&o.ty, &inp.ty) && !canvas::compatible(&inp.ty, &o.ty) { continue }
+        if let Some(src) = in_link(g, i) {
+            bridge(g, i, &src);
+        }
+    }
+    if keep_all {
+        for (i, inp) in node.inputs.iter().enumerate() {
+            let Some(src) = in_link(g, i) else { continue };
+            if let Some(out) = node.outputs.iter().position(|o| canvas::compatible(&o.ty, &inp.ty) || canvas::compatible(&inp.ty, &o.ty)) {
+                bridge(g, out, &src);
+            }
+        }
+    }
+    let dead: Vec<i64> = g.links.values().filter(|l| l.origin_id == id || l.target_id == id).map(|l| l.id).collect();
+    for lid in &dead {
+        g.links.remove(lid);
+    }
+    for n in &mut g.nodes {
+        for o in &mut n.outputs {
+            o.links.retain(|l| !dead.contains(l));
+            o.links.sort_unstable();
+        }
+    }
+    g.nodes.retain(|n| n.id != id);
+}
+
 pub fn sync(graph: &mut Graph, nodes: &[Node], links: &[Link], groups: &[Group]) {
     for (i, n) in nodes.iter().enumerate() {
         if let Some(w) = graph.nodes.iter_mut().find(|w| w.id == n.id) {
@@ -1466,6 +1581,57 @@ pub fn sync_io(sg: &mut Subgraph) {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn lora_rows_cross_loader_kinds() {
+        let mut wf = Workflow::from_json(json!({"nodes": [
+            {"id": 1, "type": "Power Lora Loader (rgthree)", "pos": [0, 0], "size": [300, 100],
+             "widgets_values": [{}, {"type": "PowerLoraLoaderHeaderWidget"}, {"on": true, "lora": "a", "strength": 0.5}, {"on": false, "lora": "b", "strength": 1}, {}, ""]},
+            {"id": 2, "type": "Power Lora Loader (rgthree)", "pos": [0, 0], "size": [300, 100],
+             "widgets_values": [{}, {"type": "PowerLoraLoaderHeaderWidget"}, {}, ""]}], "links": []})).unwrap();
+        let rows = lora_rows(&wf.root.nodes[0]).unwrap();
+        assert_eq!(rows.len(), 2);
+        assert!(set_lora_rows(&mut wf.root.nodes[1], &rows));
+        assert_eq!(lora_rows(&wf.root.nodes[1]).unwrap(), rows);
+        let v = wf.root.nodes[1].widgets_values.as_array().unwrap();
+        assert_eq!(v.len(), 6);
+        assert_eq!(v[1]["type"], "PowerLoraLoaderHeaderWidget");
+        assert_eq!(v[2]["lora"], "a");
+        assert_eq!(v[5], "");
+        // Replacing (not appending) on a second paste.
+        assert!(set_lora_rows(&mut wf.root.nodes[1], &rows[..1]));
+        assert_eq!(lora_rows(&wf.root.nodes[1]).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn delete_bridges_model_through_lora_loader() {
+        // ckpt(1) -MODEL-> lora(2) -MODEL-> ksampler(3); clip too: ckpt -CLIP-> lora -CLIP-> enc(4)
+        let mut w = Workflow::from_json(json!({
+            "nodes": [
+                {"id": 1, "type": "Ckpt", "pos": [0, 0], "inputs": [], "outputs": [
+                    {"name": "MODEL", "type": "MODEL", "links": [1]}, {"name": "CLIP", "type": "CLIP", "links": [2]}]},
+                {"id": 2, "type": "LoraLoader", "pos": [300, 0], "inputs": [
+                    {"name": "model", "type": "MODEL", "link": 1}, {"name": "clip", "type": "CLIP", "link": 2}],
+                    "outputs": [{"name": "MODEL", "type": "MODEL", "links": [3, 5]}, {"name": "CLIP", "type": "CLIP", "links": [4]}]},
+                {"id": 3, "type": "KSampler", "pos": [600, 0], "inputs": [{"name": "model", "type": "MODEL", "link": 3}], "outputs": []},
+                {"id": 4, "type": "Enc", "pos": [600, 200], "inputs": [{"name": "clip", "type": "CLIP", "link": 4}], "outputs": []},
+                {"id": 5, "type": "KSampler", "pos": [600, 400], "inputs": [{"name": "model", "type": "MODEL", "link": 5}], "outputs": []}
+            ],
+            "links": [[1, 1, 0, 2, 0, "MODEL"], [2, 1, 1, 2, 1, "CLIP"], [3, 2, 0, 3, 0, "MODEL"], [4, 2, 1, 4, 0, "CLIP"], [5, 2, 0, 5, 0, "MODEL"]],
+            "groups": []
+        })).unwrap();
+        delete_node_bridging(&mut w.root, "2", true);
+        assert!(w.root.node("2").is_none());
+        let src = |lid: i64| { let l = &w.root.links[&lid]; (l.origin_id.clone(), l.origin_slot, l.target_id.clone()) };
+        assert_eq!(src(3), ("1".into(), 0, "3".into()));
+        assert_eq!(src(5), ("1".into(), 0, "5".into()));
+        assert_eq!(src(4), ("1".into(), 1, "4".into()));
+        assert_eq!(w.root.links.len(), 3);
+        assert_eq!(w.root.node("1").unwrap().outputs[0].links, vec![3, 5]);
+        // A node with nothing feeding it just loses its links.
+        delete_node_bridging(&mut w.root, "1", true);
+        assert!(w.root.links.is_empty());
+    }
 
     fn wf() -> Workflow {
         Workflow::from_json(json!({

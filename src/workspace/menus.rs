@@ -66,6 +66,21 @@ struct Clip {
 struct Clipspace {
     image: Option<String>,
     widgets: Vec<(String, Value)>,
+    /// Source node type and its raw `widgets_values`: a same-type target takes them whole,
+    /// which covers JS-only widgets (Power Lora Loader rows, Lora Manager) the schema hides.
+    ty: String,
+    raw: Value,
+    /// LoRA rows of a row-based loader (or the single LoRA of a plain Load LoRA), so rows
+    /// cross between Power Lora Loader, Lora Manager and Load LoRA nodes.
+    loras: Option<Vec<graph_view::LoraRow>>,
+}
+
+/// The LoRA of a plain Load LoRA node as one row.
+fn single_lora(widgets: &[(String, Value)]) -> Option<Vec<graph_view::LoraRow>> {
+    let get = |k: &str| widgets.iter().find(|(n, _)| n == k).map(|(_, v)| v);
+    let name = get("lora_name")?.as_str()?.to_owned();
+    let strength = get("strength_model").or(get("strength")).and_then(Value::as_f64).unwrap_or(1.0);
+    Some(vec![graph_view::LoraRow { name, strength, clip: get("strength_clip").and_then(Value::as_f64), on: true }])
 }
 
 thread_local! {
@@ -380,7 +395,15 @@ impl Workspace {
         // during sampling (live previews).
         let image = self.image_slot(doc, &id).map(|(_, v)| v).or(shown);
         let widgets = self.widget_values(doc, &id);
-        e.push(item("Copy (Clipspace)", self.act(doc, move |_, _| CLIPSPACE.set(Some(Clipspace { image: image.clone(), widgets: widgets.clone() })))));
+        let (ty, raw, loras) = {
+            let d = doc.borrow();
+            match graph_ref(&d).node(&id) {
+                Some(n) => (n.ty.clone(), n.widgets_values.clone(), graph_view::lora_rows(n).or_else(|| single_lora(&widgets))),
+                None => (String::new(), Value::Null, None),
+            }
+        };
+        let clip = Clipspace { image, widgets, ty, raw, loras };
+        e.push(item("Copy (Clipspace)", self.act(doc, move |_, _| CLIPSPACE.set(Some(clip.clone())))));
         if CLIPSPACE.with_borrow(Option::is_some) {
             let i = id.clone();
             e.push(item("Paste (Clipspace)", self.act(doc, move |w, d| w.paste_clipspace(d, &i))));
@@ -601,34 +624,80 @@ impl Workspace {
     /// values, then an image widget takes the copied picture.
     fn paste_clipspace(&self, doc: &DocRef, id: &str) {
         let Some(c) = CLIPSPACE.with_borrow(Clone::clone) else { return };
+        self.sync_doc(doc);
         let same_kind = |a: &Value, b: &Value| std::mem::discriminant(a) == std::mem::discriminant(b) || (a.is_number() && b.is_number());
-        let mut sets: Vec<(usize, Value)> = {
+        let (same_ty, target_rows, mut sets): (bool, bool, Vec<(usize, Value)>) = {
             let d = doc.borrow();
+            let Some(n) = graph_ref(&d).node(id) else { return };
             let reg = self.registry.borrow();
-            let Some((n, def)) = graph_ref(&d).node(id).and_then(|n| Some((n, reg.get(&n.ty)?))) else { return };
-            prompt::widget_slots(n, def)
-                .into_iter()
+            let slots = reg.get(&n.ty).map(|def| prompt::widget_slots(n, def)).unwrap_or_default();
+            let sets = slots
+                .iter()
                 .filter(|s| s.role == prompt::Role::Value)
                 .filter_map(|s| c.widgets.iter().find(|(k, v)| *k == s.name && same_kind(v, &s.value)).map(|(_, v)| (s.idx, v.clone())))
-                .collect()
+                .collect();
+            (n.ty == c.ty && c.raw.is_array(), graph_view::lora_rows(n).is_some(), sets)
         };
+        let mut whole = None;
+        if same_ty {
+            // Same node type: every value, JS-only widgets included (what the web
+            // frontend's per-widget copy misses on Power Lora Loader).
+            whole = Some(c.raw.clone());
+            sets.clear();
+        }
         // Any image widget takes the picture, an empty one too (a fresh Load Image).
-        if let (Some((idx, _)), Some(img)) = (self.image_widget(doc, id), c.image) {
+        if let (Some((idx, _)), Some(img)) = (self.image_widget(doc, id), c.image.clone()) {
             sets.push((idx, Value::String(img)));
         }
-        if sets.is_empty() {
+        let rows = c.loras.filter(|r| !same_ty && !r.is_empty());
+        if whole.is_none() && sets.is_empty() && rows.is_none() {
+            self.append_log("[clipspace] nothing on this node matches the copied values");
             return;
         }
         {
             let mut d = doc.borrow_mut();
             let Some(n) = graph_mut(&mut d).nodes.iter_mut().find(|n| n.id == id) else { return };
+            if let Some(w) = whole {
+                n.widgets_values = w;
+            }
             for (idx, v) in sets {
                 if let Some(slot) = n.widgets_values.get_mut(idx) {
                     *slot = v;
                 }
             }
+            if let Some(rows) = rows {
+                if target_rows {
+                    graph_view::set_lora_rows(n, &rows);
+                } else if let Some(r) = rows.iter().find(|r| r.on).or(rows.first()) {
+                    // A plain Load LoRA takes the first active row.
+                    drop(d);
+                    self.set_single_lora(doc, id, r);
+                    self.edited(doc);
+                    return;
+                }
+            }
         }
         self.edited(doc);
+    }
+
+    /// Fill a Load LoRA-style node (`lora_name` + `strength_model`/`strength_clip`) from a row.
+    fn set_single_lora(&self, doc: &DocRef, id: &str, r: &graph_view::LoraRow) {
+        let mut d = doc.borrow_mut();
+        let reg = self.registry.borrow();
+        let Some(n) = graph_mut(&mut d).nodes.iter_mut().find(|n| n.id == id) else { return };
+        let Some(def) = reg.get(&n.ty) else { return };
+        let slots = prompt::widget_slots(n, def);
+        for s in slots.iter().filter(|s| s.role == prompt::Role::Value) {
+            let v = match s.name.as_str() {
+                "lora_name" => Value::from(r.name.clone()),
+                "strength_model" | "strength" => Value::from(r.strength),
+                "strength_clip" => Value::from(r.clip.unwrap_or(r.strength)),
+                _ => continue,
+            };
+            if let Some(slot) = n.widgets_values.get_mut(s.idx) {
+                *slot = v;
+            }
+        }
     }
 
     fn convert(&self, doc: &DocRef, ids: &[String], group: Option<usize>) {

@@ -40,16 +40,34 @@ fn main() -> adw::glib::ExitCode {
     // backend guard watches, so it has to be claimed before anything can be launched.
     // For agents/scripts: relaunch the running UI's backend without closing the UI.
     // Same as `gapplication action io.github.comfygnome.ComfyGnome restart-backend`.
-    if std::env::args().any(|a| a == "--restart-backend") {
+    // `--queue PATH…`: open each workflow (JSON or PNG with metadata) in the running UI and queue it there.
+    let argv: Vec<String> = std::env::args().collect();
+    let queue: Vec<String> = argv.iter().skip_while(|a| *a != "--queue").skip(1).cloned().collect();
+    if argv.iter().any(|a| a == "--restart-backend") || argv.iter().any(|a| a == "--queue") {
         use adw::glib::{prelude::ToVariant, Variant};
         let none = adw::gio::Cancellable::NONE;
-        let args = ("restart-backend", Vec::<Variant>::new(), std::collections::HashMap::<String, Variant>::new()).to_variant();
-        let r = adw::gio::bus_get_sync(adw::gio::BusType::Session, none).and_then(|c| {
-            c.call_sync(Some(APP_ID), "/io/github/comfygnome/ComfyGnome", "org.freedesktop.Application", "ActivateAction", Some(&args), None, adw::gio::DBusCallFlags::NONE, 5000, none)
-        });
-        if let Err(e) = r {
-            eprintln!("comfy-gnome: no running instance ({e})");
-            return adw::glib::ExitCode::FAILURE;
+        let calls: Vec<(&str, Vec<Variant>)> = if queue.is_empty() {
+            vec![("restart-backend", vec![])]
+        } else {
+            queue.iter().map(|p| {
+                let abs = std::fs::canonicalize(p).map(|a| a.to_string_lossy().into_owned()).unwrap_or_else(|_| p.clone());
+                ("queue-file", vec![abs.to_variant()])
+            }).collect()
+        };
+        let bus = match adw::gio::bus_get_sync(adw::gio::BusType::Session, none) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("comfy-gnome: no session bus ({e})");
+                return adw::glib::ExitCode::FAILURE;
+            }
+        };
+        for (name, param) in calls {
+            let args = (name, param, std::collections::HashMap::<String, Variant>::new()).to_variant();
+            let r = bus.call_sync(Some(APP_ID), "/io/github/comfygnome/ComfyGnome", "org.freedesktop.Application", "ActivateAction", Some(&args), None, adw::gio::DBusCallFlags::NONE, 5000, none);
+            if let Err(e) = r {
+                eprintln!("comfy-gnome: no running instance ({e})");
+                return adw::glib::ExitCode::FAILURE;
+            }
         }
         return adw::glib::ExitCode::SUCCESS;
     }
@@ -83,6 +101,8 @@ Without options the splash screen asks what to do. For agents and scripts:
   --host HOST           backend host (default 127.0.0.1)
   --port N              backend port (default 8188)
   --restart-backend     relaunch the running UI's backend, keep the UI
+  --queue PATH…         open each workflow (.json, or .png with embedded workflow) in the running UI
+                        as a temporary tab and queue it once from there (live previews, outputs, history)
 Overrides apply to this run only; the splash's saved settings are not changed.";
 
 /// What the command line asked for: `None` = show the splash.
@@ -275,6 +295,17 @@ fn build_window(app: &adw::Application) {
         let ws = ws.clone();
         let act = adw::gio::SimpleAction::new("restart-backend", None);
         act.connect_activate(move |_, _| ws.reboot_now());
+        app.add_action(&act);
+    }
+
+    {
+        let ws = ws.clone();
+        let act = adw::gio::SimpleAction::new("queue-file", Some(adw::glib::VariantTy::STRING));
+        act.connect_activate(move |_, p| {
+            if let Some(path) = p.and_then(|v| v.str()) {
+                ws.queue_file(path);
+            }
+        });
         app.add_action(&act);
     }
 

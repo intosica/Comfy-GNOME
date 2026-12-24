@@ -6,6 +6,19 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [0.2.0-beta.21] - 2026-12-23
+
+### Added
+- `--queue FILE…`: hand workflow JSON (or a PNG with embedded workflow) to the running instance over D-Bus; each opens as a tab and is queued once, so agent/script jobs are visible and editable live.
+
+### Fixed
+- Deleting a node keeps the connection through it, like the web frontend (`Comfy.Node.BypassAllLinksOnDelete`): removing a LoRA loader between MODEL→MODEL leaves MODEL→MODEL wired.
+- LoRA Manager's in-node list no longer switches off while another node overlaps it: only the covered part is masked, and clicks there go to the covering node.
+- LoRA Manager rows no longer go blank after undo/redo.
+- Copy/Paste (Clipspace) works for Power Lora Loader (rgthree) and LoRA Manager rows, including across loader kinds (Power Lora ↔ LoRA Manager ↔ Load LoRA).
+- Queue/canvas image previews retry when the backend is slow (model swaps, high RAM) instead of staying blank; video thumbnails grab one frame via ffmpeg rather than downloading the clip; finished-queue videos each get their own cache file so playback isn't overwritten.
+- Undo/redo: no phantom steps after opening, undoing or loading node definitions (which also wiped redo); consecutive edits to the same text box become one step; the initial text of a box is no longer undoable to empty.
+
 ## [0.2.0-beta.20] - 2026-12-20
 
 ### Added

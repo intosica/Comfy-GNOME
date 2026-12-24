@@ -6,7 +6,7 @@
 
 <p align="center">A native GTK4 / libadwaita frontend for <a href="https://github.com/comfyanonymous/ComfyUI">ComfyUI</a>, written in Rust.</p>
 
-<p align="center"><b>0.2.0-beta.20</b> — beta: fixes and features land fast, saved workflows stay compatible.
+<p align="center"><b>0.2.0-beta.21</b> — beta: fixes and features land fast, saved workflows stay compatible.
 See <a href="CHANGELOG.md">CHANGELOG.md</a>.</p>
 
 <p align="center"><img src="docs/screenshots/graph.png" alt="Comfy-GNOME editing a workflow"></p>
@@ -156,7 +156,7 @@ the host through `flatpak-spawn --host`.
 
 Scripts and agents can skip the splash: `./launch-system.sh --launch` launches with the saved settings,
 `--connect` attaches to a running backend, and `--script`, `--comfy-dir`, `--args`, `--host`, `--port` override them
-for one run. `comfy-gnome --help` lists the flags.
+for one run. `comfy-gnome --queue job.json` hands a workflow (JSON or PNG with embedded workflow) to the running app, which opens it as a tab and queues it once. `comfy-gnome --help` lists the flags.
 
 The app passes its **Port** setting to launch scripts as well as folder launches, so a script must forward `"$@"`
 to `main.py` when it sets its own port (the app's port wins). Closing the window stops the whole backend process

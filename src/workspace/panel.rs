@@ -981,7 +981,10 @@ fn editor(w: &Widget, commit: Rc<dyn Fn(Value)>) -> Option<gtk::Widget> {
         }
         WKind::Text { multiline: true } => {
             let tv = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).top_margin(4).bottom_margin(4).left_margin(6).right_margin(6).build();
-            tv.buffer().set_text(&display(&w.value));
+            let b = tv.buffer();
+            b.begin_irreversible_action(); // loading the value is not an undoable edit
+            b.set_text(&display(&w.value));
+            b.end_irreversible_action();
             let sc = gtk::ScrolledWindow::builder().child(&tv).height_request(120).build();
             sc.add_css_class("prop-text");
             let (c, tv2) = (commit, tv.clone());

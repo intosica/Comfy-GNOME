@@ -40,6 +40,9 @@ thread_local! {
     static ON_DOM: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
     /// What the page currently draws (window-relative px of the view): pointer goes there.
     static HITS: RefCell<Vec<[f64; 4]>> = const { RefCell::new(Vec::new()) };
+    /// Canvas areas (Shift px, current frame) where a later node covers a DOM row: masked
+    /// out of the page and left to the canvas, pointer included.
+    static HOLES: RefCell<Vec<[f64; 4]>> = const { RefCell::new(Vec::new()) };
     /// The overlay the view lives in while it draws DOM widgets over the canvas.
     static HOME: RefCell<Option<gtk::Overlay>> = const { RefCell::new(None) };
     static LAYOUT: RefCell<String> = const { RefCell::new(String::new()) };
@@ -162,6 +165,7 @@ pub fn stop() {
     SENT.with(|l| l.take());
     PAINTED.with(|l| l.take());
     XFORM.with(|x| x.set(None));
+    HOLES.with(|h| h.take());
     if let Some(id) = SETTLE.with(|t| t.take()) {
         id.remove();
     }
@@ -247,6 +251,13 @@ pub fn applied(key: &str, graph: Value) {
 /// The next [`sync`] reloads the mirror (undo, a graph replaced wholesale).
 pub fn forget() {
     LAST.with(|l| l.take());
+    // The reload rebuilds the page's elements: an unchanged layout must still be sent again,
+    // and until it shows the canvas draws the stand-ins (else: blank rows after an undo).
+    LAYOUT.with(|l| l.take());
+    PAINTED.with(|p| p.take());
+    SENT.with(|s| s.borrow_mut().clear());
+    XFORM.with(|x| x.set(None));
+    redraw_area();
 }
 
 /// A backend websocket text frame, for `api.addEventListener` hooks.
@@ -300,6 +311,7 @@ pub fn attach(overlay: &gtk::Overlay) {
     LAYOUT.with(|l| l.take());
     PAINTED.with(|l| l.take());
     XFORM.with(|x| x.set(None));
+    HOLES.with(|h| h.take());
     if let Some(id) = SETTLE.with(|t| t.take()) {
         id.remove();
     }
@@ -323,7 +335,8 @@ pub fn pointer(x: f64, y: f64, held: bool) {
     let Some(sh) = shift() else { return };
     // Mid-motion the page is drawn moved: its hit rects are only right once it caught up.
     let still = XFORM.with(|t| t.get()).is_some_and(|(k, dx, dy)| k == 1.0 && dx.abs() < 0.5 && dy.abs() < 0.5);
-    let on = still && on_canvas(&view) && HITS.with(|h| h.borrow().iter().any(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]));
+    let holed = HOLES.with(|h| h.borrow().iter().any(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]));
+    let on = still && !holed && on_canvas(&view) && HITS.with(|h| h.borrow().iter().any(|r| x >= r[0] && y >= r[1] && x < r[0] + r[2] && y < r[1] + r[3]));
     if on != sh.can_target() && std::env::var_os("CG_IMPLANT_DEBUG").is_some() {
         eprintln!("[implant] pointer {x:.0},{y:.0} -> page {on}");
     }
@@ -453,10 +466,15 @@ fn pending() -> bool {
 /// The canvas `area` is about to draw with view `(offset, zoom)` and these DOM widget rows
 /// `(node id, widget name, x, y, w, h)` (x/y area px, w/h canvas units): line up what the page
 /// shows with this frame, and give the page the new layout once the view stands still.
-pub fn layout(area: &gtk::Widget, rows: Vec<(String, String, f64, f64, f64, f64)>, offset: (f64, f64), zoom: f64) {
+pub fn layout(area: &gtk::Widget, rows: Vec<(String, String, f64, f64, f64, f64)>, holes: Vec<[f64; 4]>, offset: (f64, f64), zoom: f64) {
     let Some(view) = IMPLANT.with(|i| i.borrow().as_ref().map(|i| i.view.clone())) else { return };
     let Some(sh) = shift().filter(|_| on_canvas(&view)) else { return };
     let off = area.compute_point(&sh, &gtk::graphene::Point::new(0.0, 0.0)).map_or((0.0, 0.0), |p| (p.x() as f64, p.y() as f64));
+    let holes: Vec<[f64; 4]> = holes.into_iter().map(|r| [r[0] + off.0, r[1] + off.1, r[2], r[3]]).collect();
+    if HOLES.with(|h| *h.borrow() != holes) {
+        HOLES.with(|h| h.replace(holes));
+        sh.queue_draw(); // a neighbour dragged over a still row leaves XFORM as it was
+    }
     let origin = (offset.0 + off.0, offset.1 + off.1);
     let rows: Vec<_> = rows.iter().map(|(n, w, x, y, rw, rh)| (n.clone(), w.clone(), [(x - offset.0) / zoom, (y - offset.1) / zoom, *rw, *rh])).collect();
     // Page coords are exactly `canvas * zoom + origin`: the transform in `recompute` relies on it.
@@ -570,13 +588,27 @@ mod imp {
                 }
             }
             let Some((k, dx, dy)) = XFORM.with(|x| x.get()) else { return };
+            let holes = HOLES.with(|h| h.borrow().clone());
             s.push_clip(&gtk::graphene::Rect::new(0.0, 0.0, w.width() as f32, w.height() as f32));
+            if !holes.is_empty() {
+                // Mask first, then the source: the page shows except where a later node covers a row.
+                s.push_mask(gtk::gsk::MaskMode::InvertedAlpha);
+                for r in &holes {
+                    s.append_color(&gtk::gdk::RGBA::BLACK, &gtk::graphene::Rect::new(r[0] as f32, r[1] as f32, r[2] as f32, r[3] as f32));
+                }
+                s.pop();
+            }
+            s.save();
             s.translate(&gtk::graphene::Point::new(dx as f32, dy as f32));
             s.scale(k as f32, k as f32);
             // Not the stamp pixel's row.
             s.push_clip(&gtk::graphene::Rect::new(0.0, 1.0, c.width() as f32, c.height() as f32 - 1.0));
             s.append_node(&node);
             s.pop();
+            s.restore();
+            if !holes.is_empty() {
+                s.pop(); // mask
+            }
             s.pop();
         }
     }
