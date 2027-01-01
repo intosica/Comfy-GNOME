@@ -14,6 +14,7 @@
 use serde_json::Value;
 use std::collections::HashMap;
 
+pub mod blueprint;
 mod convert;
 
 /// Node ids are numbers in files, except nodes unpacked from subgraphs ("39:7"),
@@ -206,22 +207,7 @@ impl Workflow {
             .as_array()
             .into_iter()
             .flatten()
-            .filter_map(|s| {
-                let id = s["id"].as_str()?.to_owned();
-                Some((
-                    id,
-                    Subgraph {
-                        name: s["name"].as_str().unwrap_or("Subgraph").to_owned(),
-                        graph: parse_graph(s)?,
-                        inputs: parse_io(&s["inputs"]),
-                        outputs: parse_io(&s["outputs"]),
-                        input_node: rect(&s["inputNode"]["bounding"]),
-                        output_node: rect(&s["outputNode"]["bounding"]),
-                        auto: Vec::new(),
-                        auto_out: Vec::new(),
-                    },
-                ))
-            })
+            .filter_map(parse_subgraph)
             .collect();
         Ok(Self { root, subgraphs, raw: v })
     }
@@ -405,10 +391,12 @@ fn write_graph(s: &mut Value, g: &Graph, object_links: bool) {
     {
         // Reconcile the node list: drop nodes deleted in the editor, append new ones.
         // Nodes created in the app exist only in the model, not in the loaded `raw`.
-        let known: std::collections::HashSet<String> = g.nodes.iter().map(|n| n.id.clone()).collect();
+        // The type must match too: a deleted node's id is handed out again (`next_id`), and
+        // its stored entry must not become the new node.
+        let known: HashMap<&str, &str> = g.nodes.iter().map(|n| (n.id.as_str(), n.ty.as_str())).collect();
         let arr = s["nodes"].as_array_mut();
         if let Some(arr) = arr {
-            arr.retain(|nv| id_of(&nv["id"]).is_some_and(|id| known.contains(&id)));
+            arr.retain(|nv| id_of(&nv["id"]).is_some_and(|id| known.get(id.as_str()).copied() == nv["type"].as_str()));
             let present: std::collections::HashSet<String> = arr.iter().filter_map(|nv| id_of(&nv["id"])).collect();
             for n in g.nodes.iter().filter(|n| !present.contains(&n.id)) {
                 arr.push(fresh_node_json(n));
@@ -776,6 +764,21 @@ fn pair(v: &Value) -> Option<(f64, f64)> {
     Some((v[0].as_f64().or_else(|| v["0"].as_f64())?, v[1].as_f64().or_else(|| v["1"].as_f64())?))
 }
 
+/// One entry of `definitions.subgraphs`, with its id.
+fn parse_subgraph(s: &Value) -> Option<(String, Subgraph)> {
+    let sg = Subgraph {
+        name: s["name"].as_str().unwrap_or("Subgraph").to_owned(),
+        graph: parse_graph(s)?,
+        inputs: parse_io(&s["inputs"]),
+        outputs: parse_io(&s["outputs"]),
+        input_node: rect(&s["inputNode"]["bounding"]),
+        output_node: rect(&s["outputNode"]["bounding"]),
+        auto: Vec::new(),
+        auto_out: Vec::new(),
+    };
+    Some((s["id"].as_str()?.to_owned(), sg))
+}
+
 fn parse_graph(v: &Value) -> Option<Graph> {
     let nodes = v["nodes"].as_array()?.iter().filter_map(parse_node).collect();
     let links = v["links"]
@@ -902,6 +905,13 @@ mod tests {
     /// Nodes and groups created in the editor exist only in the model, and nodes/groups
     /// deleted there still exist in the loaded `raw`. `write_graph` has to reconcile both
     /// directions — that bug shipped once and silently dropped every new node on save.
+    #[test]
+    fn a_reused_id_does_not_inherit_the_deleted_node() {
+        let mut wf = Workflow::from_str(r#"{"nodes":[{"id":1,"type":"CLIPTextEncode","pos":[0,0],"size":[1,1]}],"links":[]}"#).expect("parse");
+        wf.root.nodes[0].ty = "RMBG".into(); // deleted, and a new node took id 1
+        assert_eq!(wf.to_json()["nodes"][0]["type"], "RMBG");
+    }
+
     #[test]
     fn to_json_reconciles_nodes_and_groups() {
         let src = r##"{"version":0.4,"nodes":[

@@ -11,7 +11,7 @@ See <a href="CHANGELOG.md">CHANGELOG.md</a>.</p>
 
 <p align="center"><img src="docs/screenshots/graph.png" alt="Comfy-GNOME editing a workflow"></p>
 
-The graph lives in one immediate-mode cairo canvas instead of a web view: pan, zoom and node dragging cost no
+The graph lives in one tile-cached cairo canvas instead of a web view: pan, zoom and node dragging cost no
 GPU time, the UI stays responsive on an integrated GPU while ComfyUI renders, and workflows load straight from
 the backend's `userdata` folder.
 
@@ -34,6 +34,11 @@ the backend's `userdata` folder.
   `(word:1.05)`, Ctrl+Enter applies, Enter inserts a newline, long prompts wrap instead of scrolling out of sight.
 - **Link Render Mode** — spline, straight, linear or hidden wires, live from Settings (`Comfy.LinkRenderMode`).
 - **Color palettes** — Settings → Appearance: the frontend's Dark, Light, Solarized, Arc, Nord and Github palettes, your web UI custom palettes, and any ComfyUI-format palette JSON in `~/.config/comfy-gnome/themes/`. Appearance → Comfy-GNOME adds an invert-text switch and a **Color Hunt theme** that themes the app from any [colorhunt.co](https://colorhunt.co/) palette.
+- **Subgraph library** — saved subgraphs and ComfyUI's blueprints are in the node search; save one with *Add Subgraph to Library*,
+  right-click yours to edit or delete.
+- **Pictures in and out** — Ctrl+V pastes a picture (or image files) into the selected Load Image or as a new one; copy any preview,
+  or drag it straight into another node, the file manager or any other program.
+- **Tag suggestions** — Enter accepts, double-tap Enter breaks the line (swappable in Settings).
 - **Image preview** — click the dark area to close; the file name sits above or below the picture (your choice in Settings).
 - **Context menus** — right-click a node, a subgraph, a group, the group-selection box or empty canvas for the same
   actions as the web UI (reload / convert / properties / modes, edit / unpack / open subgraph, rename / duplicate /
@@ -156,7 +161,7 @@ the host through `flatpak-spawn --host`.
 
 Scripts and agents can skip the splash: `./launch-system.sh --launch` launches with the saved settings,
 `--connect` attaches to a running backend, and `--script`, `--comfy-dir`, `--args`, `--host`, `--port` override them
-for one run. `comfy-gnome --queue job.json` hands a workflow (JSON or PNG with embedded workflow) to the running app, which opens it as a tab and queues it once. `comfy-gnome --help` lists the flags.
+for one run. `comfy-gnome --queue job.json` hands a workflow (JSON or PNG with embedded workflow) to the running app, which queues it once without opening a tab (click the job in the queue to open it). `comfy-gnome --help` lists the flags.
 
 The app passes its **Port** setting to launch scripts as well as folder launches, so a script must forward `"$@"`
 to `main.py` when it sets its own port (the app's port wins). Closing the window stops the whole backend process
@@ -180,6 +185,9 @@ group, native or Flatpak — including a script's `python` and browser shim.
 | Ctrl+F | Find in workflow (titles, widget values, prompts, notes, groups, subgraphs) |
 | Ctrl+↑/↓ | Weight the word or selection in a prompt |
 | ←/→ or PgUp/PgDn | Step through a job's images in the lightbox |
+| Ctrl+C (lightbox) | Copy the picture |
+| Ctrl+V | Paste nodes or a picture, whichever was copied last |
+| Enter, Enter | New line while tag suggestions are open |
 | Shift-click | Add to selection (Shift when closing a tab skips the unsaved prompt) |
 | Ctrl+click | Toggle a thumbnail in the MTB browser (Ctrl+drag draws a selection rectangle) |
 
@@ -193,6 +201,7 @@ src/workspace.rs       OverlaySplitView: sidebar | header + Paned(canvas / log)
 src/workspace/         sidebar pages and dialogs (media, library, settings, find, templates, tab menu…)
 src/pngmeta.rs         PNG metadata reader (embedded workflow / prompt)
 src/canvas/mod.rs      the immediate-mode canvas
+src/canvas/tiles.rs    cached drawing: tiles, damage, zoom scaling
 src/workflow.rs        workflow JSON parse/serialize, subgraph handling
 src/settings_defs.rs   reads the backend's setting definitions
 tools/demo/            mock ComfyUI backend used for the screenshots and UI work without models

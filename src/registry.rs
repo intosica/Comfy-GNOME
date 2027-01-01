@@ -97,6 +97,47 @@ pub struct Registry {
     /// Node names in `/object_info` order (core nodes first): the frontend's list order,
     /// which breaks ties in search and orders the category tree.
     pub order: Vec<String>,
+    /// Saved subgraphs, by the node type they are listed under ([`BLUEPRINT_PREFIX`] + name).
+    pub blueprints: BTreeMap<String, Blueprint>,
+}
+
+/// `BLUEPRINT_TYPE_PREFIX`.
+pub const BLUEPRINT_PREFIX: &str = "SubgraphBlueprint.";
+
+/// A subgraph from the library, listed like a node and inserted as a copy.
+#[derive(Debug, Clone)]
+pub struct Blueprint {
+    pub name: String,
+    pub wf: std::sync::Arc<Value>,
+    /// Path below `subgraphs/` for the user's own; `None` for shipped ones (read-only).
+    pub file: Option<String>,
+    def: NodeDef,
+}
+
+impl Blueprint {
+    /// `subgraphStore.registerNodeDef`: the listing's sockets are the instance node's. `info` is
+    /// the backend's entry for shipped blueprints. `None` if `wf` is no blueprint.
+    pub fn new(name: &str, wf: Value, file: Option<String>, info: &Value) -> Option<Self> {
+        let (node, top) = crate::workflow::blueprint::parts(&wf)?;
+        let list = |k: &str| node[k].as_array().cloned().unwrap_or_default();
+        let inputs: serde_json::Map<String, Value> = list("inputs").iter().filter_map(|i| Some((i["name"].as_str()?.to_owned(), serde_json::json!([i["type"].as_str().unwrap_or("*")])))).collect();
+        let sub = if file.is_some() { Some("User") } else { info["category"].as_str().or_else(|| top["category"].as_str()).filter(|c| !c.is_empty()) };
+        let root = crate::nodesearch::source::BLUEPRINT_CATEGORY;
+        let extra = &wf["extra"];
+        let desc = extra["BlueprintDescription"].as_str().or_else(|| top["description"].as_str()).unwrap_or("User generated subgraph blueprint");
+        let aliases = if info["search_aliases"].is_array() { &info["search_aliases"] } else { &extra["BlueprintSearchAliases"] };
+        let def = parse_node(&format!("{BLUEPRINT_PREFIX}{name}"), &serde_json::json!({
+            "input": { "required": inputs },
+            "output": list("outputs").iter().map(|o| Value::from(o["type"].as_str().unwrap_or("*"))).collect::<Vec<_>>(),
+            "output_name": list("outputs").iter().map(|o| o["name"].clone()).collect::<Vec<_>>(),
+            "display_name": name,
+            "description": desc,
+            "category": sub.map_or_else(|| root.to_owned(), |c| format!("{root}/{c}")),
+            "python_module": "blueprint",
+            "search_aliases": aliases,
+        }))?;
+        Some(Self { name: name.to_owned(), wf: std::sync::Arc::new(wf), file, def })
+    }
 }
 
 impl Registry {
@@ -112,7 +153,7 @@ impl Registry {
             let def = serde_json::json!({"input":{"required":{"v":["*",{}]}},"output":["*"],"category":"utils","python_module":"nodes","display_name":"Reroute"});
             nodes.extend(parse_node("Reroute", &def).map(|d| ("Reroute".to_owned(), d)));
         }
-        let mut r = Self { nodes, order };
+        let mut r = Self { nodes, order, blueprints: BTreeMap::new() };
         r.mark_custom_widgets();
         r
     }
@@ -140,6 +181,30 @@ impl Registry {
                     opts.iter_mut().flat_map(|o| o.1.iter_mut()).for_each(fix);
                 }
             }
+        }
+    }
+
+    /// Replace the subgraph library.
+    pub fn set_blueprints(&mut self, list: Vec<Blueprint>) {
+        for k in std::mem::take(&mut self.blueprints).into_keys() {
+            self.nodes.remove(&k);
+        }
+        self.order.retain(|k| !k.starts_with(BLUEPRINT_PREFIX));
+        list.into_iter().for_each(|b| self.add_blueprint(b));
+    }
+
+    pub fn add_blueprint(&mut self, b: Blueprint) {
+        let key = b.def.name.clone();
+        self.remove_blueprint(&key);
+        self.nodes.insert(key.clone(), b.def.clone());
+        self.order.push(key.clone());
+        self.blueprints.insert(key, b);
+    }
+
+    pub fn remove_blueprint(&mut self, key: &str) {
+        if self.blueprints.remove(key).is_some() {
+            self.nodes.remove(key);
+            self.order.retain(|k| k != key);
         }
     }
 

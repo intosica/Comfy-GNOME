@@ -30,12 +30,13 @@ pub fn stem(name: &str) -> &str {
 impl Index {
     /// `GET /experiment/models` + one `GET /experiment/models/{folder}` per folder (~2 s on a big
     /// install). Earlier folders win on name clashes (`loras` before `lora_gguf`).
-    pub fn load(client: &Client) -> Self {
+    /// `None` if any request failed (busy backend): a partial index would hide previews all session.
+    pub fn load(client: &Client) -> Option<Self> {
         let mut map = HashMap::new();
-        let folders = client.get("/experiment/models").unwrap_or_default();
+        let folders = client.get("/experiment/models").map_err(|e| eprintln!("[preview] model index: {e}")).ok()?;
         for f in folders.as_array().into_iter().flatten() {
             let Some(folder) = f["name"].as_str() else { continue };
-            let Ok(files) = client.get(&format!("/experiment/models/{}", percent_encode(folder))) else { continue };
+            let files = client.get(&format!("/experiment/models/{}", percent_encode(folder))).map_err(|e| eprintln!("[preview] model index {folder}: {e}")).ok()?;
             for m in files.as_array().into_iter().flatten() {
                 let Some(name) = m["name"].as_str() else { continue };
                 let e = Entry { folder: folder.to_owned(), index: m["pathIndex"].as_i64().unwrap_or(0), name: name.to_owned() };
@@ -43,7 +44,7 @@ impl Index {
                 map.entry(name.to_owned()).or_insert(e);
             }
         }
-        Index(map)
+        Some(Index(map))
     }
 
     pub fn get(&self, option: &str) -> Option<&Entry> {

@@ -2,8 +2,8 @@
 //! Node Library sidebar panel (`reference/Node Library.png`): searchable category tree over
 //! `/object_info`. Clicking a node adds it at the centre of the visible canvas.
 //!
-//! ponytail: one expander per top-level category, children built on first expand. Bookmarks,
-//! blueprints and per-extension sections of the web panel are not mirrored — the tree already
+//! ponytail: one expander per top-level category, children built on first expand. Subgraph
+//! blueprints are a category of it. Bookmarks and per-extension sections of the web panel are not mirrored — the tree already
 //! reaches every node, and `Add Node…` (double-click on empty canvas) still exists.
 
 use super::*;
@@ -135,6 +135,8 @@ fn fill_nodes(ws: &Workspace, parent: &gtk::Box, defs: &[Row]) {
         row.append(&gtk::Label::builder().label(d.category.replace('/', " › ")).xalign(1.0).css_classes(["dim-label", "caption"]).build());
         let btn = gtk::Button::builder().css_classes(["flat", "node-row"]).child(&row).tooltip_text(d.description.clone()).build();
         let (ws, ty) = (ws.clone(), d.name.clone());
+        let hide = btn.downgrade();
+        ws.blueprint_menu(&btn, &ty, Rc::new(|| {}), Rc::new(move || hide.upgrade().iter().for_each(|b| b.set_visible(false))));
         btn.connect_clicked(move |_| add_node(&ws, &ty));
         parent.append(&btn);
     }

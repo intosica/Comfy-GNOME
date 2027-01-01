@@ -16,13 +16,7 @@ impl Workspace {
         match op {
             "upload" => {
                 let (me, d, id) = (self.clone(), doc.clone(), id.to_owned());
-                let (image, mask) = (idx("image"), idx("mask_file"));
-                self.pick_and_upload(move |value| {
-                    // A new picture invalidates the old mask (different size / content).
-                    let mut set = vec![(image, Value::from(value))];
-                    set.push((mask, Value::from("")));
-                    me.set_values(&d, &id, &set);
-                });
+                self.pick_and_upload(move |value| me.bbox_set_image(&d, &id, value));
             }
             "show_prompt" => {
                 let on = v.as_bool().unwrap_or(false);
@@ -40,6 +34,14 @@ impl Workspace {
             _ => {}
         }
         true
+    }
+
+    /// New picture for Image BBox Layout (upload button or a drop on the node). A mask belongs
+    /// to one picture (size / content), so it is cleared, as in the web extension.
+    pub(super) fn bbox_set_image(&self, doc: &DocRef, id: &str, value: String) {
+        let Some(slots) = self.bbox_slots(doc, id) else { return };
+        let idx = |k: &str| slots.get(k).map(|s| s.idx);
+        self.set_values(doc, id, &[(idx("image"), Value::from(value)), (idx("mask_file"), Value::from(""))]);
     }
 
     pub(super) fn bbox_slots_pub(&self, doc: &DocRef, id: &str) -> bool {

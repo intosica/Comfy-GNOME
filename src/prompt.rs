@@ -333,7 +333,12 @@ fn push_defaults(inputs: &[Input], out: &mut Vec<Value>) {
 pub fn map_widgets<'v>(inputs: &[Input], vals: &mut impl Iterator<Item = &'v Value>, prefix: &str, out: &mut Map<String, Value>) {
     for i in inputs.iter().filter(|i| i.is_widget()) {
         // Workflows saved before a widget existed are short: the frontend uses the default.
-        let Some(v) = vals.next().or(i.opts.get("default")) else { continue };
+        let Some(mut v) = vals.next().or(i.opts.get("default")) else { continue };
+        // ...and a number widget added after the save can land on a stale trailing value (""), which ComfyUI rejects
+        let dflt = default_of(i);
+        if matches!(i.kind, Kind::Int | Kind::Float) && !v.is_number() {
+            v = &dflt;
+        }
         let name = format!("{prefix}{}", i.name);
         // Dynamic-combo children get no control_after_generate slot (golden data).
         if prefix.is_empty() {

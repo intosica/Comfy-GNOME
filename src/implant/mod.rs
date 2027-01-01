@@ -455,7 +455,7 @@ fn shown(seq: u64) {
 /// the canvas never redraws again.
 fn redraw_area() {
     if let Some(a) = AREA.with(|a| a.borrow().clone()) {
-        glib::idle_add_local_once(move || a.queue_draw());
+        glib::idle_add_local_once(move || crate::canvas::repaint(&a));
     }
 }
 
@@ -571,11 +571,13 @@ mod imp {
             let Some(node) = sn.to_node() else { return };
             if pending() {
                 // A private software renderer: the window's own (GL) one must not render mid-frame.
-                thread_local!(static PROBE: Option<gtk::gsk::Renderer> = {
+                // Never dropped: disposing a still-realized renderer aborts GSK (it did, at exit,
+                // when the thread-local was torn down), and unrealizing then is too late.
+                thread_local!(static PROBE: std::mem::ManuallyDrop<Option<gtk::gsk::Renderer>> = std::mem::ManuallyDrop::new({
                     let r: gtk::gsk::Renderer = gtk::gsk::CairoRenderer::new().upcast();
                     r.realize(None).ok().map(|_| r)
-                });
-                if let Some(r) = PROBE.with(Clone::clone) {
+                }));
+                if let Some(r) = PROBE.with(|p| Option::clone(p)) {
                     // One pixel rendered and read back per page frame, only while a layout is on its way.
                     let t = r.render_texture(&node, Some(&gtk::graphene::Rect::new(0.0, 0.0, 1.0, 1.0)));
                     let mut px = [0u8; 4];

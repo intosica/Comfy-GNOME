@@ -284,6 +284,25 @@ impl Client {
             .map_err(err)
     }
 
+    /// Files below `dir` in the user folder (paths relative to it).
+    pub fn userdata_list(&self, dir: &str) -> Result<Vec<String>, String> {
+        let v = self.get(&format!("/api/userdata?dir={}&recurse=true&split=false&full_info=true", percent_encode(dir)))?;
+        Ok(v.as_array().into_iter().flatten().filter_map(|e| e["path"].as_str().map(str::to_owned)).collect())
+    }
+
+    /// A text file of the user folder. The route is one segment: the path is encoded whole.
+    pub fn userdata_get(&self, path: &str) -> Result<String, String> {
+        self.agent.get(&format!("{}/api/userdata/{}", self.base, percent_encode(path))).call().map_err(err)?.into_string().map_err(|e| e.to_string())
+    }
+
+    pub fn userdata_put(&self, path: &str, body: &[u8]) -> Result<(), String> {
+        self.agent.post(&format!("{}/api/userdata/{}", self.base, percent_encode(path))).set("Content-Type", "application/json").send_bytes(body).map(drop).map_err(err)
+    }
+
+    pub fn userdata_delete(&self, path: &str) -> Result<(), String> {
+        self.agent.delete(&format!("{}/api/userdata/{}", self.base, percent_encode(path))).call().map(drop).map_err(err)
+    }
+
     pub fn delete_workflow(&self, file: &str) -> Result<(), String> {
         let url = format!("{}/api/userdata/{}", self.base, percent_encode(&format!("workflows/{file}")));
         self.agent.delete(&url).call().map(drop).map_err(err)

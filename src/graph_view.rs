@@ -567,7 +567,9 @@ pub fn set_lm_page(on: bool) {
 /// The property panel keeps the stand-ins, so the values stay editable without the page.
 fn dom_rows(n: &workflow::Node, def: Option<&crate::registry::NodeDef>, mut ws: Vec<Widget>) -> Vec<Widget> {
     let dom = crate::implant::dom_widgets(&n.id, &n.ty);
-    if dom.is_empty() {
+    // Image BBox Layout is drawn natively (bbox_widgets): its page editor would be a second,
+    // out-of-sync copy that swallows drops (they never reach our upload_target).
+    if dom.is_empty() || n.ty == "ImageBBoxLayout" {
         return ws;
     }
     let lm = lm_indices(n).is_some();
@@ -711,7 +713,7 @@ fn bbox_overlay(n: &workflow::Node, reg: &Registry) -> Option<canvas::Overlay> {
     }
     let m = bbox_slots(n, reg)?;
     let mask = Some(bbox_str(&m, "mask_file")).filter(|v| !v.is_empty()).map(image_query);
-    let boxes = crate::maskedit::parse_boxes(bbox_str(&m, "bbox_data")).iter().map(|b| [b.x, b.y, b.w, b.h]).collect();
+    let boxes = crate::maskedit::parse_boxes(bbox_str(&m, "bbox_data")).iter().map(|b| ([b.x, b.y, b.w, b.h], b.subtract)).collect();
     Some(canvas::Overlay { mask, boxes, alpha_mask: false })
 }
 

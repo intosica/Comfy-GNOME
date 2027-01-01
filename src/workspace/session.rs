@@ -7,9 +7,43 @@
 
 use super::{DocRef, Workspace};
 use crate::workflow;
-use adw::glib;
+use adw::{gio, glib};
 use serde_json::{json, Value};
 use std::path::PathBuf;
+use std::sync::Arc;
+
+/// A tab's workflow: still to be serialised, or the text of the last save.
+enum Body {
+    Json(Value),
+    Text(Arc<str>),
+}
+
+/// `session.json` from each tab's header object and workflow text.
+fn compose(active: usize, heads: &[String], texts: &[Arc<str>]) -> String {
+    let mut out = String::with_capacity(texts.iter().map(|t| t.len() + 200).sum());
+    out.push_str(&format!("{{\"version\":1,\"active\":{active},\"tabs\":["));
+    for (i, (h, t)) in heads.iter().zip(texts).enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        out.push_str(&h[..h.len() - 1]); // reopen the header's `}`
+        out.push_str(",\"workflow\":");
+        out.push_str(t);
+        out.push('}');
+    }
+    out.push_str("]}");
+    out
+}
+
+fn write(body: &str) -> std::io::Result<()> {
+    let p = path();
+    if let Some(dir) = p.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let tmp = p.with_extension("json.tmp");
+    std::fs::write(&tmp, body)?;
+    std::fs::rename(&tmp, &p)
+}
 
 fn path() -> PathBuf {
     glib::user_config_dir().join("comfy-gnome").join("session.json")
@@ -29,46 +63,58 @@ impl Workspace {
         });
     }
 
+    /// Only the tabs changed since the last save are serialised again; that text and the disk
+    /// write happen in a worker. (Every edit used to rewrite every open tab on the UI thread.)
     pub(super) fn save_session(&self) {
         if !self.persist.get() || self.restoring.get() {
             return;
         }
-        // Canvas moves/wires live in the canvas until synced; flush before serialising.
-        for d in self.docs.borrow().iter() {
-            self.sync_doc(d);
+        if self.session_busy.replace(true) {
+            // The running write must land first, or an older state could overwrite this one.
+            return self.schedule_session();
         }
-        let active = self
-            .tabs
-            .selected_page()
-            .and_then(|p| self.docs.borrow().iter().position(|d| d.borrow().page == p))
-            .unwrap_or(0);
-        let tabs: Vec<Value> = self
-            .docs
-            .borrow()
-            .iter()
-            .map(|d| {
-                let d = d.borrow();
-                let (zoom, off) = d.canvas.view();
-                json!({
-                    "file": d.file,
-                    "temp": d.temp,
-                    "dirty": d.dirty,
-                    "view": [zoom, off.0, off.1],
-                    "workflow": d.wf.to_json(),
-                })
+        let docs = self.docs.borrow().clone();
+        let shown = self.tabs.selected_page();
+        let active = docs.iter().position(|d| Some(&d.borrow().page) == shown.as_ref()).unwrap_or(0);
+        let mut tabs: Vec<(String, Body)> = Vec::with_capacity(docs.len());
+        for (i, doc) in docs.iter().enumerate() {
+            // Canvas moves/wires live in the canvas until synced. Only the tab on screen can have any.
+            if i == active || doc.borrow().session.is_none() {
+                self.sync_doc(doc);
+                doc.borrow_mut().session = None;
+            }
+            let d = doc.borrow();
+            let (zoom, off) = d.view.unwrap_or_else(|| d.canvas.view());
+            let head = json!({"file": d.file, "temp": d.temp, "dirty": d.dirty, "view": [zoom, off.0, off.1]}).to_string();
+            let body = match &d.session {
+                Some(t) => Body::Text(t.clone()),
+                None => Body::Json(d.wf.to_json()),
+            };
+            tabs.push((head, body));
+        }
+        let me = self.clone();
+        let stamps: Vec<_> = docs.iter().map(|d| (std::rc::Rc::downgrade(d), d.borrow().edits)).collect();
+        glib::spawn_future_local(async move {
+            let done = gio::spawn_blocking(move || {
+                let texts: Vec<Arc<str>> = tabs.iter().map(|(_, b)| match b {
+                    Body::Text(t) => t.clone(),
+                    Body::Json(v) => v.to_string().into(),
+                }).collect();
+                let heads: Vec<String> = tabs.into_iter().map(|t| t.0).collect();
+                (write(&compose(active, &heads, &texts)), texts)
             })
-            .collect();
-        let body = json!({"version": 1, "active": active, "tabs": tabs});
-        let p = path();
-        let Some(dir) = p.parent() else { return };
-        if let Err(e) = std::fs::create_dir_all(dir) {
-            self.append_log(&format!("[session] {e}"));
-            return;
-        }
-        let tmp = p.with_extension("json.tmp");
-        if let Err(e) = std::fs::write(&tmp, body.to_string()).and_then(|_| std::fs::rename(&tmp, &p)) {
-            self.append_log(&format!("[session] {e}"));
-        }
+            .await;
+            me.session_busy.set(false);
+            let Ok((res, texts)) = done else { return me.append_log("[session] worker panicked") };
+            if let Err(e) = res {
+                me.append_log(&format!("[session] {e}"));
+            }
+            for ((doc, edits), t) in stamps.into_iter().zip(texts) {
+                if let Some(d) = doc.upgrade().filter(|d| d.borrow().edits == edits) {
+                    d.borrow_mut().session = Some(t);
+                }
+            }
+        });
     }
 
     /// Reopen the saved tab set. Called after settings load, before the blank fallback.
@@ -101,7 +147,7 @@ impl Workspace {
         }
         for (doc, view, dirty) in restored {
             if let Some((z, x, y)) = view {
-                doc.borrow().canvas.set_view(z, (x, y));
+                doc.borrow_mut().view = Some((z, (x, y)));
             }
             if dirty {
                 {
@@ -116,6 +162,25 @@ impl Workspace {
             self.tabs.set_selected_page(&doc.borrow().page);
         }
         self.restoring.set(false);
+        if let Some(doc) = self.active_doc() {
+            self.show_doc(&doc); // the others when they are looked at
+        }
         self.append_log(&format!("[session] restored {} tab(s)", self.docs.borrow().len()));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn composed_session_is_valid_json() {
+        let heads: Vec<String> = ["a \"b\".json", "c"].iter().map(|f| json!({"file": f, "temp": true, "dirty": false, "view": [1.0, 2.5, 3.0]}).to_string()).collect();
+        let texts: Vec<Arc<str>> = vec!["{\"nodes\":[]}".into(), "{\"nodes\":[1]}".into()];
+        let v: Value = serde_json::from_str(&compose(1, &heads, &texts)).unwrap();
+        assert_eq!(v["active"], 1);
+        assert_eq!(v["tabs"][0]["file"], "a \"b\".json");
+        assert_eq!(v["tabs"][1]["workflow"]["nodes"][0], 1);
+        assert_eq!(v["tabs"][1]["view"][1], 2.5);
     }
 }

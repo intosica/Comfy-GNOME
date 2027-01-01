@@ -27,7 +27,8 @@
   Element.prototype.setAttribute = function (k, v) {
     return setAttr.call(this, k, this instanceof HTMLImageElement && /^src$/i.test(k) && VIDEO.test(String(v)) ? "" : v);
   };
-  window.addEventListener("error", (e) => log("error", [e.error || e.message]));
+  // Events with neither (non-script errors) only ever logged "error: undefined", thousands a day.
+  window.addEventListener("error", (e) => (e.error || e.message) && log("error", [e.error || e.message]));
   window.addEventListener("unhandledrejection", (e) => log("error", [e.reason]));
 
   // Anything we don't implement: a callable, constructible, writable no-op, so an
@@ -493,6 +494,7 @@
 
   // `registerNodeDef`: the per-type class every extension's beforeRegisterNodeDef patches.
   app.graph = new LGraph();
+  window.graph = app.graph; // the web UI's global; easy-use calls bare `graph.getNodeById` on every `executing`
   const registerNodeDef = async (name, data) => {
     const ComfyNode = class extends LGraphNode {
       constructor(title) {
@@ -963,7 +965,9 @@
           const n = app.graph.getNodeById(nid(String(id)));
           try { n?.onExecuted?.(m.data.output); } catch (e) { console.error(`${n.type}.onExecuted`, e); }
         }
-        api.dispatchEvent(new CustomEvent(m.type, { detail: m.data }));
+        // Same unwrapping as the frontend's api.ts: extensions read `detail.exec_info`, `detail` = node id.
+        const detail = m.type === "status" ? m.data?.status ?? null : m.type === "executing" ? m.data?.display_node ?? m.data?.node ?? null : m.data;
+        api.dispatchEvent(new CustomEvent(m.type, { detail }));
         poke();
       });
     },

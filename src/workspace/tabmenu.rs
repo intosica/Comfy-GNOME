@@ -78,6 +78,13 @@ impl Workspace {
     }
 
     /// Plain "Open Workflow": a file chooser for workflow JSON, or media carrying one.
+    /// A blank, unsaved tab (Ctrl+N).
+    pub(super) fn new_workflow(&self) {
+        if let Ok(wf) = workflow::Workflow::from_json(serde_json::json!({"nodes": [], "links": [], "version": 0.4})) {
+            self.open_temp("Unsaved Workflow", wf);
+        }
+    }
+
     pub(super) fn open_file_dialog(&self) {
         let f = gtk::FileFilter::new();
         f.set_name(Some("Workflows (json, png, webp, mp4, webm, mkv)"));
@@ -359,6 +366,9 @@ impl Workspace {
 
     /// Rename a stored workflow (tab menu and sidebar row menu); open tabs follow.
     pub(super) fn rename_file(&self, old: String) {
+        if old.starts_with(super::blueprints::DOC_PREFIX) {
+            return self.append_log("[rename] a blueprint keeps its name; use Add Subgraph to Library to save it under another");
+        }
         let me = self.clone();
         self.name_dialog("Rename Workflow", "Rename", &stem(&old), move |name| {
             let dir = old.rsplit_once('/').map(|(d, _)| format!("{d}/")).unwrap_or_default();
@@ -397,6 +407,9 @@ impl Workspace {
     }
 
     pub(super) fn toggle_bookmark_file(&self, file: String) {
+        if file.starts_with(super::blueprints::DOC_PREFIX) {
+            return self.append_log("[bookmark] only stored workflows can be bookmarked");
+        }
         {
             let mut bm = self.bookmarks.borrow_mut();
             if !bm.remove(&file) {
@@ -425,6 +438,9 @@ impl Workspace {
     pub(super) fn save_doc(&self, doc: &DocRef, done: Done) {
         if doc.borrow().temp {
             return self.save_as_dialog(doc, done);
+        }
+        if doc.borrow().file.starts_with(super::blueprints::DOC_PREFIX) {
+            return self.save_blueprint_doc(doc, done);
         }
         let file = doc.borrow().file.clone();
         self.write_doc(doc, file, done);

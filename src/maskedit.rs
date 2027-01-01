@@ -26,6 +26,12 @@ pub struct BBox {
     pub caption: String,
     /// `None` = automatic.
     pub strength: Option<f64>,
+    /// px the box fades out past its edge; `None` = auto (box size × the node's auto percent).
+    pub feather: Option<f64>,
+    /// px of picture around the box shown to the model in per-box passes; `None` = auto.
+    pub context: Option<f64>,
+    /// Red subtraction box: cuts its area out of the boxes it overlaps, no prompt of its own.
+    pub subtract: bool,
 }
 
 pub fn parse_boxes(s: &str) -> Vec<BBox> {
@@ -42,6 +48,9 @@ pub fn parse_boxes(s: &str) -> Vec<BBox> {
                 h: f("h")?,
                 caption: b["caption"].as_str().unwrap_or_default().to_owned(),
                 strength: f("strength"),
+                feather: f("feather"),
+                context: f("context"),
+                subtract: b["subtract"].as_bool() == Some(true),
             })
         })
         .collect()
@@ -49,7 +58,22 @@ pub fn parse_boxes(s: &str) -> Vec<BBox> {
 
 pub fn boxes_json(b: &[BBox]) -> String {
     let r8 = |v: f64| (v * 1e8).round() / 1e8;
-    let a: Vec<Value> = b.iter().map(|b| json!({"x": r8(b.x), "y": r8(b.y), "w": r8(b.w), "h": r8(b.h), "caption": b.caption, "strength": b.strength})).collect();
+    let a: Vec<Value> = b
+        .iter()
+        .map(|b| {
+            let mut v = json!({"x": r8(b.x), "y": r8(b.y), "w": r8(b.w), "h": r8(b.h), "caption": b.caption, "strength": b.strength});
+            if let Some(f) = b.feather {
+                v["feather"] = f.into();
+            }
+            if let Some(c) = b.context {
+                v["context"] = c.into();
+            }
+            if b.subtract {
+                v["subtract"] = true.into();
+            }
+            v
+        })
+        .collect();
     Value::Array(a).to_string()
 }
 
@@ -68,7 +92,15 @@ const GRID: f64 = 16.0;
 const HANDLE: f64 = 6.0;
 const UNDO_MAX: usize = 20;
 const MASK_RGB: (f64, f64, f64) = (214.0 / 255.0, 64.0 / 255.0, 230.0 / 255.0);
-use crate::canvas::BOX_COLORS as COLORS;
+use crate::canvas::{BOX_COLORS as COLORS, CUT_COLOR};
+
+fn box_color(i: usize, b: &BBox) -> u32 {
+    if b.subtract { CUT_COLOR } else { COLORS[i % COLORS.len()] }
+}
+
+fn box_name(i: usize, b: &BBox) -> String {
+    format!("{}{}", if b.subtract { "Cut " } else { "" }, i + 1)
+}
 
 fn snap_n(v: f64, out: f64) -> f64 {
     ((v * out / GRID).round() * GRID / out).clamp(0.0, 1.0)
@@ -125,6 +157,7 @@ pub struct Outcome {
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Box,
+    Cut,
     Brush,
     Erase,
     Pan,
@@ -164,6 +197,9 @@ struct St {
     redo: Vec<Snap>,
     mask_dirty: bool,
     fitted: bool,
+    /// The picture pre-scaled for the current zoom when zoomed out: a filtered downscale of the
+    /// full picture on every frame is what made painting lag.
+    scaled: Option<(f64, ImageSurface)>,
 }
 
 impl St {
@@ -368,6 +404,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
         redo: Vec::new(),
         mask_dirty: false,
         fitted: false,
+        scaled: None,
     }));
 
     let win = adw::Window::builder().title(&setup.title).default_width(1280).default_height(860).modal(true).build();
@@ -394,6 +431,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     };
     if box_mode {
         add_tool("Box", "Draw region boxes (C)", Tool::Box);
+        add_tool("Cut", "Draw red subtraction boxes: they cut their area out of the boxes they overlap (X)", Tool::Cut);
     }
     add_tool("Brush", "Paint the mask (B)", Tool::Brush);
     add_tool("Eraser", "Erase the mask (E)", Tool::Erase);
@@ -434,6 +472,18 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     let caption = gtk::TextView::builder().wrap_mode(gtk::WrapMode::WordChar).left_margin(6).right_margin(6).top_margin(6).bottom_margin(6).build();
     let cap_sc = gtk::ScrolledWindow::builder().child(&caption).min_content_height(120).hscrollbar_policy(gtk::PolicyType::Never).css_classes(["card"]).build();
     let strength = gtk::Entry::builder().placeholder_text("auto").tooltip_text("Denoising strength for just this box (0–1). Blank = auto.").build();
+    let feather = gtk::Entry::builder()
+        .placeholder_text("auto")
+        .tooltip_text("Px this box fades out past its edge so the edit blends in. Blank = auto: from the box's size (smaller box = larger share) and the node's auto percent.")
+        .build();
+    let context = gtk::Entry::builder()
+        .placeholder_text("auto")
+        .tooltip_text("Per-box passes: px of picture around the box shown to the model. Blank = auto: from the box's size and the node's auto percent.")
+        .build();
+    let subtract = gtk::CheckButton::builder()
+        .label("Subtract (red cut box)")
+        .tooltip_text("Cuts this box's area out of the boxes it overlaps; it gets no caption of its own.")
+        .build();
     let del = gtk::Button::builder().label("Delete box").css_classes(["destructive-action"]).build();
     let clear_boxes = gtk::Button::with_label("Clear boxes");
     let editor = gtk::Box::new(gtk::Orientation::Vertical, 6);
@@ -443,9 +493,18 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     srow.append(&gtk::Label::builder().label("Strength").xalign(0.0).hexpand(true).build());
     srow.append(&strength);
     editor.append(&srow);
+    let frow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    frow.append(&gtk::Label::builder().label("Feather (px)").xalign(0.0).hexpand(true).build());
+    frow.append(&feather);
+    editor.append(&frow);
+    let crow = gtk::Box::new(gtk::Orientation::Horizontal, 6);
+    crow.append(&gtk::Label::builder().label("Context (px)").xalign(0.0).hexpand(true).build());
+    crow.append(&context);
+    editor.append(&crow);
+    editor.append(&subtract);
     editor.append(&del);
     let hint = gtk::Label::builder()
-        .label("Drag on the picture to add a box; drag a box to move it, its handles to resize. Boxes snap to the 16 px output grid.")
+        .label("Drag on the picture to add a box; drag a box to move it, its handles to resize. Boxes snap to the 16 px output grid. Cut draws red boxes that remove their area from the boxes under them.")
         .wrap(true)
         .xalign(0.0)
         .css_classes(["dim-label", "caption"])
@@ -470,7 +529,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     foot.set_margin_top(4);
     foot.set_margin_bottom(4);
     foot.append(&info);
-    foot.append(&gtk::Label::builder().label(if box_mode { "C box · B brush · E eraser · Space pan · wheel zoom · [ ] size · Ctrl+Z undo" } else { "B brush · E eraser · Space pan · wheel zoom · [ ] size · Ctrl+Z undo" }).css_classes(["dim-label", "caption"]).build());
+    foot.append(&gtk::Label::builder().label(if box_mode { "C box · X cut · B brush · E eraser · Space pan · wheel zoom · [ ] size · Ctrl+Z undo" } else { "B brush · E eraser · Space pan · wheel zoom · [ ] size · Ctrl+Z undo" }).css_classes(["dim-label", "caption"]).build());
     let tv = adw::ToolbarView::builder().content(&body).build();
     tv.add_top_bar(&head);
     tv.add_bottom_bar(&foot);
@@ -482,19 +541,29 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     type Hook = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
     let render_side: Hook = Rc::default();
     {
-        let (st, chips, editor, caption, strength, syncing, area, rs) =
-            (st.clone(), chips.clone(), editor.clone(), caption.clone(), strength.clone(), syncing.clone(), area.clone(), render_side.clone());
+        let (st, chips, editor, caption, strength, feather, context, subtract, syncing, area, rs) = (
+            st.clone(),
+            chips.clone(),
+            editor.clone(),
+            caption.clone(),
+            strength.clone(),
+            feather.clone(),
+            context.clone(),
+            subtract.clone(),
+            syncing.clone(),
+            area.clone(),
+            render_side.clone(),
+        );
         let me = rs.clone();
         *rs.borrow_mut() = Some(Rc::new(move || {
             let s = st.borrow();
             let Some(bs) = &s.boxes else { return };
             chips.remove_all();
             for (i, b) in bs.iter().enumerate() {
-                let label = if b.caption.is_empty() { format!("{}", i + 1) } else { format!("{} · {}", i + 1, b.caption.chars().take(14).collect::<String>()) };
+                let label = if b.caption.is_empty() || b.subtract { box_name(i, b) } else { format!("{} · {}", i + 1, b.caption.chars().take(14).collect::<String>()) };
                 let btn = gtk::ToggleButton::builder().label(&label).active(s.sel == Some(i)).build();
-                let c = COLORS[i % COLORS.len()];
-                btn.add_css_class(&format!("bbox-chip-{}", i % COLORS.len()));
-                btn.set_tooltip_text(Some(&format!("Box {} (#{c:06x})", i + 1)));
+                let c = box_color(i, b);
+                btn.set_tooltip_text(Some(&format!("{} {} (#{c:06x})", if b.subtract { "Subtraction box" } else { "Box" }, i + 1)));
                 let (st2, me2, area2) = (st.clone(), me.clone(), area.clone());
                 btn.connect_clicked(move |_| {
                     st2.borrow_mut().sel = Some(i);
@@ -508,9 +577,17 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
             }
             let cur = s.sel.and_then(|i| bs.get(i));
             editor.set_sensitive(cur.is_some());
+            let cut = cur.is_some_and(|b| b.subtract);
+            caption.set_sensitive(!cut);
+            strength.set_sensitive(!cut);
+            feather.set_sensitive(!cut);
+            context.set_sensitive(!cut);
             syncing.set(true);
+            subtract.set_active(cut);
             caption.buffer().set_text(cur.map_or("", |b| b.caption.as_str()));
             strength.set_text(&cur.and_then(|b| b.strength).map(|v| v.to_string()).unwrap_or_default());
+            feather.set_text(&cur.and_then(|b| b.feather).map(|v| v.to_string()).unwrap_or_default());
+            context.set_text(&cur.and_then(|b| b.context).map(|v| v.to_string()).unwrap_or_default());
             syncing.set(false);
         }));
     }
@@ -554,6 +631,55 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
             if let Some(bx) = s.boxes.as_mut().and_then(|v| v.get_mut(i)) {
                 bx.strength = val;
             }
+        });
+    }
+    {
+        let (st, syncing) = (st.clone(), syncing.clone());
+        feather.connect_changed(move |e| {
+            if syncing.get() {
+                return;
+            }
+            let mut s = st.borrow_mut();
+            let Some(i) = s.sel else { return };
+            let t = e.text();
+            let v = t.trim();
+            let val = if v.is_empty() { None } else { v.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 512.0).round()) };
+            if let Some(bx) = s.boxes.as_mut().and_then(|v| v.get_mut(i)) {
+                bx.feather = val;
+            }
+        });
+    }
+    {
+        let (st, syncing) = (st.clone(), syncing.clone());
+        context.connect_changed(move |e| {
+            if syncing.get() {
+                return;
+            }
+            let mut s = st.borrow_mut();
+            let Some(i) = s.sel else { return };
+            let t = e.text();
+            let v = t.trim();
+            let val = if v.is_empty() { None } else { v.parse::<f64>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.0, 2048.0).round()) };
+            if let Some(bx) = s.boxes.as_mut().and_then(|v| v.get_mut(i)) {
+                bx.context = val;
+            }
+        });
+    }
+    {
+        let (st, syncing, area, side_now) = (st.clone(), syncing.clone(), area.clone(), side_now.clone());
+        subtract.connect_toggled(move |c| {
+            if syncing.get() {
+                return;
+            }
+            let mut s = st.borrow_mut();
+            let Some(i) = s.sel else { return };
+            s.push_undo();
+            if let Some(bx) = s.boxes.as_mut().and_then(|v| v.get_mut(i)) {
+                bx.subtract = c.is_active();
+            }
+            drop(s);
+            area.queue_draw();
+            glib::idle_add_local_once(side_now.clone());
         });
     }
     let delete_sel: Rc<dyn Fn()> = {
@@ -601,31 +727,56 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
             }
             cr.set_source_rgb(0.12, 0.12, 0.13);
             cr.paint().ok();
+            if s.scale < 1.0 && s.scaled.as_ref().is_none_or(|(k, _)| *k != s.scale) {
+                let (w, h) = ((s.nat.0 * s.scale).ceil() as i32, (s.nat.1 * s.scale).ceil() as i32);
+                s.scaled = ImageSurface::create(Format::Rgb24, w.max(1), h.max(1)).ok().and_then(|v| {
+                    let c = Context::new(&v).ok()?;
+                    c.scale(s.scale, s.scale);
+                    c.set_source_surface(&s.img, 0.0, 0.0).ok()?;
+                    c.source().set_filter(cairo::Filter::Good);
+                    c.paint().ok()?;
+                    drop(c);
+                    Some((s.scale, v))
+                });
+            }
             cr.save().ok();
             cr.translate(s.off.0, s.off.1);
-            cr.scale(s.scale, s.scale);
-            if cr.set_source_surface(&s.img, 0.0, 0.0).is_ok() {
-                cr.source().set_filter(if s.scale > 2.0 { cairo::Filter::Nearest } else { cairo::Filter::Good });
-                cr.paint().ok();
+            match s.scaled.as_ref().filter(|(k, _)| *k == s.scale) {
+                Some((_, v)) => {
+                    cr.set_source_surface(v, 0.0, 0.0).ok();
+                    cr.paint().ok();
+                    cr.scale(s.scale, s.scale);
+                }
+                None => {
+                    cr.scale(s.scale, s.scale);
+                    if cr.set_source_surface(&s.img, 0.0, 0.0).is_ok() {
+                        cr.source().set_filter(if s.scale > 2.0 { cairo::Filter::Nearest } else { cairo::Filter::Bilinear });
+                        cr.paint().ok();
+                    }
+                }
             }
             cr.scale(1.0 / s.k, 1.0 / s.k);
             cr.set_source_rgba(MASK_RGB.0, MASK_RGB.1, MASK_RGB.2, 0.55);
-            cr.mask_surface(&s.mask, 0.0, 0.0).ok();
+            let mask = cairo::SurfacePattern::create(&s.mask);
+            mask.set_filter(if s.scale / s.k > 2.0 { cairo::Filter::Nearest } else { cairo::Filter::Bilinear });
+            cr.mask(&mask).ok();
             cr.restore().ok();
             // Boxes in screen space so strokes and labels keep their size at any zoom.
             if let Some(bs) = &s.boxes {
                 cr.select_font_face("Sans", cairo::FontSlant::Normal, cairo::FontWeight::Bold);
                 cr.set_font_size(13.0);
                 for (i, b) in bs.iter().enumerate() {
-                    let c = COLORS[i % COLORS.len()];
+                    let c = box_color(i, b);
                     let (x0, y0, x1, y1) = s.box_scr(b);
                     rgb(cr, c, 0.12);
                     cr.rectangle(x0, y0, x1 - x0, y1 - y0);
                     cr.fill_preserve().ok();
                     rgb(cr, c, 1.0);
                     cr.set_line_width(if s.sel == Some(i) { 3.0 } else { 2.0 });
+                    cr.set_dash(if b.subtract { &[8.0, 5.0] } else { &[] }, 0.0);
                     cr.stroke().ok();
-                    let label = if b.caption.is_empty() { format!("{}", i + 1) } else { format!("{} {}", i + 1, b.caption) };
+                    cr.set_dash(&[], 0.0);
+                    let label = if b.caption.is_empty() || b.subtract { box_name(i, b) } else { format!("{} {}", i + 1, b.caption) };
                     let label: String = label.chars().take(48).collect();
                     let tw = cr.text_extents(&label).map_or(20.0, |e| e.x_advance());
                     rgb(cr, c, 0.9);
@@ -649,6 +800,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
             // Brush ring.
             if let (Some(p), Tool::Brush | Tool::Erase, false) = (s.ptr, s.tool, s.space) {
                 let r = s.size * s.scale / 2.0;
+                cr.new_path(); // show_text above leaves a current point; arc would draw a line from it
                 cr.set_line_width(1.5);
                 cr.set_source_rgba(0.0, 0.0, 0.0, 0.8);
                 cr.arc(p.0, p.1, r + 1.0, 0.0, std::f64::consts::TAU);
@@ -670,7 +822,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
             let s = st.borrow();
             let name = match (s.tool, s.space || matches!(s.drag, Drag::Pan { .. })) {
                 (_, true) | (Tool::Pan, _) => "grab",
-                (Tool::Box, _) => "crosshair",
+                (Tool::Box | Tool::Cut, _) => "crosshair",
                 _ => "none",
             };
             area.set_cursor_from_name(Some(name));
@@ -680,7 +832,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     let set_tool: Rc<dyn Fn(Tool)> = {
         let (st, area, btns, set_cursor) = (st.clone(), area.clone(), tool_btns.clone(), set_cursor.clone());
         Rc::new(move |t| {
-            if !st.borrow().boxes.is_some() && t == Tool::Box {
+            if !st.borrow().boxes.is_some() && matches!(t, Tool::Box | Tool::Cut) {
                 return;
             }
             st.borrow_mut().tool = t;
@@ -746,8 +898,11 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
     {
         let (st, area) = (st.clone(), area.clone());
         motion.connect_motion(move |_, x, y| {
-            st.borrow_mut().ptr = Some((x, y));
-            area.queue_draw();
+            let mut s = st.borrow_mut();
+            s.ptr = Some((x, y));
+            if matches!(s.tool, Tool::Brush | Tool::Erase) {
+                area.queue_draw(); // only the brush ring follows the pointer
+            }
         });
     }
     {
@@ -795,7 +950,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
                         s.paint(p, p, erase);
                         s.drag = Drag::Paint { last: p, erase };
                     }
-                    Tool::Box => {
+                    Tool::Box | Tool::Cut => {
                         if let Some(h) = s.hit_handle((x, y)) {
                             s.push_undo();
                             s.drag = Drag::Resize { i: s.sel.unwrap_or(0), h };
@@ -808,8 +963,9 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
                             s.push_undo();
                             let (nx, ny) = ((p.0 / s.nat.0).clamp(0.0, 1.0), (p.1 / s.nat.1).clamp(0.0, 1.0));
                             let (ax, ay) = (snap_n(nx, s.out.0), snap_n(ny, s.out.1));
+                            let subtract = s.tool == Tool::Cut;
                             let v = s.boxes.as_mut().unwrap();
-                            v.push(BBox { x: ax, y: ay, w: 0.0, h: 0.0, caption: String::new(), strength: None });
+                            v.push(BBox { x: ax, y: ay, w: 0.0, h: 0.0, caption: String::new(), strength: None, feather: None, context: None, subtract });
                             let i = v.len() - 1;
                             s.sel = Some(i);
                             s.drag = Drag::NewBox { ax, ay, i };
@@ -918,6 +1074,7 @@ pub fn open(parent: Option<&gtk::Window>, setup: Setup, done: impl Fn(Outcome) +
                 Key::b => set_tool(Tool::Brush),
                 Key::e => set_tool(Tool::Erase),
                 Key::c => set_tool(Tool::Box),
+                Key::x => set_tool(Tool::Cut),
                 Key::v => set_tool(Tool::Pan),
                 Key::bracketleft => size2.set_value((size2.value() * 0.85).floor()),
                 Key::bracketright => size2.set_value((size2.value() * 1.15).ceil()),
@@ -1011,6 +1168,16 @@ mod tests {
         assert_eq!(b[1].x, 0.1);
         assert_eq!(parse_boxes(&boxes_json(&b)), b);
         assert!(parse_boxes("garbage").is_empty());
+        let c = parse_boxes(r#"[{"x":0,"y":0,"w":0.5,"h":0.5,"subtract":true}]"#);
+        assert!(c[0].subtract && !b[0].subtract);
+        assert_eq!(parse_boxes(&boxes_json(&c)), c);
+        assert!(!boxes_json(&b).contains("subtract"));
+        let f = parse_boxes(r#"[{"x":0,"y":0,"w":0.5,"h":0.5,"feather":48}]"#);
+        assert_eq!(f[0].feather, Some(48.0));
+        assert!(boxes_json(&f).contains("\"feather\":48") && !boxes_json(&b).contains("feather"));
+        let c = parse_boxes(r#"[{"x":0,"y":0,"w":0.5,"h":0.5,"context":96}]"#);
+        assert_eq!((c[0].context, c[0].feather), (Some(96.0), None));
+        assert!(boxes_json(&c).contains("\"context\":96") && !boxes_json(&b).contains("context"));
     }
 
     #[test]

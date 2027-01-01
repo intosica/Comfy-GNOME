@@ -66,8 +66,8 @@ window.__cgDrop = async (x, y, name, src) => {
 "#;
 
 /// Drop an image on a LoRA card to make it the preview, like the manager in a browser. WebKit's
-/// own drop only sees real files, and our in-app drags (queue, media browser) carry a JSON
-/// string instead, so the view takes every drop natively and hands the card a `File`.
+/// own drop gets local files only, not the backend's pictures (queue rows), so the view takes
+/// every drop natively and hands the card a `File`.
 fn install_drop(view: &webkit::WebView) {
     if let Some(ucm) = view.user_content_manager() {
         ucm.add_script(&webkit::UserScript::new(DROP_JS, webkit::UserContentInjectedFrames::TopFrame, webkit::UserScriptInjectionTime::Start, &[], &[]));
@@ -120,19 +120,15 @@ enum Src {
 /// (file name, where to read it) from a file-manager drop, a URI string, or an in-app picture.
 fn source(v: &glib::Value) -> Option<(String, Src)> {
     let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Queue pictures live on the server (same origin as this page).
+    if let Some(q) = crate::workspace::pictures::local().and_then(|d| Some((d.name, d.query.filter(|q| !q.starts_with("file:"))?))) {
+        return Some((q.0, Src::Url(format!("/view?{}", q.1))));
+    }
     if let Ok(l) = v.get::<gtk::gdk::FileList>() {
         let p = l.files().first()?.path()?;
         return Some((name(&p), Src::File(p)));
     }
     let s = v.get::<String>().ok()?;
-    if let Some(d) = crate::workspace::parse_image_drag(&s) {
-        // Queue pictures live on the server (same origin as this page); browser files on disk.
-        return match (d.paths.into_iter().next(), d.query) {
-            (Some(p), _) => Some((name(&p), Src::File(p))),
-            (None, Some(q)) => Some((d.name, Src::Url(format!("/view?{q}")))),
-            _ => None,
-        };
-    }
     let u = s.lines().next()?.trim();
     if u.starts_with("file://") {
         let p = gtk::gio::File::for_uri(u).path()?;

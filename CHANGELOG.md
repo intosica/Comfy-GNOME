@@ -6,6 +6,34 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
+## [Unreleased]
+
+### Added
+- Subgraph library: your saved subgraphs (`user/default/subgraphs`, shared with the web UI) and the blueprints ComfyUI and node packs ship are listed in the node search and the Node Library, and insert as independent copies. **Add Subgraph to Library** (node menu, or the save button in the selection toolbar) stores one; right-click yours in a list to edit or delete it.
+- Paste pictures from the clipboard: Ctrl+V (or **Paste Image**) fills the selected Load Image node, or adds one at the pointer. Copied image files work too. Whatever was copied last wins, nodes or picture.
+- Copy pictures: Ctrl+C / **Copy** in the full-size preview, and **Copy Image** in the menus of the preview pane, queue rows and media browser.
+- Drag pictures out to any program (file manager, browser, editor, chat) from the full-size preview, the preview pane, queue rows, the media browser and nodes. The icon under the pointer is a thumbnail of at most 96 px. Settings → Comfy-GNOME → Canvas: dragging a node's picture can move the node instead, as before.
+- Settings → Comfy-GNOME → Tag suggestions: what Enter does (accept, or break the line) and the double-tap time (default 300 ms).
+- **New Workflow** button in the header bar (left of Open) and Ctrl+N: a blank, unsaved tab.
+- `CG_STALL_DEBUG=<ms>` reports on stderr whenever the UI thread was busy for longer than that.
+
+### Changed
+- Tag suggestions: a double-tap of Enter breaks the line instead of accepting the tag; the setting above swaps the two. Esc closes the list first, the editor second.
+- Canvas drawing: the scene is painted once into cached tiles. Panning moves them, edits and live previews repaint only the tiles they touch, a zoom shows them scaled until the wheel rests. On a 525-node workflow a pan frame went from about 45 ms to under 1 ms on average, a node drag to about 0.3 ms.
+
+### Fixed
+- Suggested tags stayed open until a space was typed: after accepting one in front of a comma, when the word was already complete, when the cursor moved away, and when a late reply came in.
+- UI freezes: saving the session (every edit rewrote every open tab), decoding pictures and live previews, and parsing `/object_info` and workflows no longer run on the UI thread; background tabs are drawn when first shown; the queue list is updated in place instead of rebuilt for every job.
+- No more per-frame callbacks while nothing moves (they kept the window's frame clock running).
+- `--queue` no longer opens a tab per job (a batch of 14 froze the app and the desktop); jobs go straight to the queue, click one to open its workflow.
+- Finished jobs now appear in the queue without switching tabs (the list only refreshed when the history count changed, which stops at the 100-run cap).
+- LoRA/model hover previews in the native selector never showed: the first hover deadlocked the preview fetch on its own model-index lock.
+- A node added after deleting another could be saved as the deleted one (ids are reused): e.g. Remove Background (RMBG) came back as CLIP Text Encode on reload. Saved entries now have to match the type too.
+- Crash on exit after the LoRA Manager / extension pages were used (`gsk_renderer_dispose: assertion failed: (!priv->is_realized)`): the implant's probe renderer is no longer disposed while realized.
+- LoRA/model hover previews no longer vanish for the session after the backend was busy: failed fetches and a partial model index are retried instead of cached.
+- Memory: canvas previews no node shows are dropped, and glibc is held to 2 arenas with a periodic trim (a day-long session had grown to ~9.5 GB, mostly swapped).
+- Extension log spam (~15k lines/day): the implant now sets the web UI's global `graph` (easy-use runtime) and unwraps `status`/`executing` events like the frontend (pysssss favicon), and drops empty "error: undefined" events.
+
 ## [0.2.0-beta.21] - 2026-12-23
 
 ### Added

@@ -369,8 +369,18 @@ fn show(d: &Rc<Dlg>, page: &Page) {
             let g = group(d, "Editing");
             text_editor_row(d, &g);
             caption_row(d, &g);
+            let g = group(d, "Tag suggestions");
+            combo_row(d, &g, SUGGEST_ENTER, "Enter key", "While suggested tags are showing in a text box. A double-tap does the other one: break the line, or accept", &["Accept tag", "New line"], &["accept", "break"]);
+            let tap = adw::SpinRow::with_range(100.0, 1000.0, 50.0);
+            tap.set_title("Double-tap time");
+            tap.set_subtitle(&format!("Longest pause between the two Enter presses, in milliseconds (default {})", crate::canvas::widgets::DOUBLE_TAP_MS));
+            tap.set_value(d.values.borrow().get(SUGGEST_TAP).and_then(Value::as_f64).unwrap_or(f64::from(crate::canvas::widgets::DOUBLE_TAP_MS)));
+            let dd = d.clone();
+            tap.connect_value_notify(move |r| commit(&dd, SUGGEST_TAP, Value::from(r.value())));
+            g.add(&tap);
             let g = group(d, "Canvas");
-            let rows: [(&str, &str, &str, &[&str], &[&str]); 9] = [
+            let rows: [(&str, &str, &str, &[&str], &[&str]); 10] = [
+                (IMAGE_DRAG, "Dragging a picture in a node", "Drag it out to another node, the file manager or any other app; or move the node with it (the title bar always moves the node)", &["Drags the picture", "Moves the node"], &["out", "move"]),
                 (SLOT_HOVER, "Socket hover", "Input/output dot under the pointer (widget inputs like find1/replace1 too): grow like ComfyUI, glow, outline ring, or nothing", &["Expand", "Glow", "Outline", "Off"], &["expand", "glow", "outline", "off"]),
                 (LINK_BTN, "Link render button", "Next to the Log/Preview toggle. Menu: pick a link style. Toggle: just hide/show links like ComfyUI", &["Link style menu", "Hide/show only", "Hidden"], &["menu", "toggle", "hidden"]),
                 (LINK_SHOW, "Show link button", "Keep it visible, or only while the Log/Preview dock is collapsed", &["Always", "Only when dock collapsed"], &["always", "collapsed"]),
@@ -818,6 +828,12 @@ pub fn batch_step(cur: f64, up: bool) -> f64 {
 }
 /// `indicator`|`underline`|`both`|`off`: what holding Shift shows (see `tabmenu::setup_shift_indicator`).
 /// `finish`|`keep`: Ctrl+F inside the in-place prompt editor finishes the edit or keeps it open.
+/// What Enter does with tag suggestions up: "accept" (double-tap = new line) or "break" (swapped).
+pub const SUGGEST_ENTER: &str = "ComfyGNOME.SuggestEnter";
+/// Double-tap time in ms; unset = `widgets::DOUBLE_TAP_MS`.
+pub const SUGGEST_TAP: &str = "ComfyGNOME.SuggestDoubleTap";
+/// Dragging the picture inside a canvas node: "out" (to other nodes and apps) or "move" the node.
+pub const IMAGE_DRAG: &str = "ComfyGNOME.NodeImageDrag";
 pub const FIND_IN_TEXT: &str = "ComfyGNOME.FindInText";
 pub const SHIFT_IND: &str = "ComfyGNOME.ShiftIndicator";
 thread_local!(static SHIFT_MODE: std::cell::Cell<(bool, bool)> = const { std::cell::Cell::new((true, false)) });
@@ -878,6 +894,9 @@ pub fn apply_gnome(key: &str, v: &Value) {
         RESIZE_GRIP => crate::canvas::set_grip_fixed(s == "fixed"),
         LORA_ROWS => crate::graph_view::set_lm_page(s != "canvas"),
         SIZE_COPY => SIZE_COPY_ON.with(|c| c.set(s != "off")),
+        SUGGEST_ENTER => crate::canvas::widgets::set_suggest_enter(s == "break"),
+        SUGGEST_TAP => crate::canvas::widgets::set_double_tap(v.as_f64().unwrap_or(0.0) as u32),
+        IMAGE_DRAG => crate::canvas::set_image_drag(s != "move"),
         FIND_IN_TEXT => crate::canvas::widgets::set_find_keeps_editor(s == "keep"),
         TOGGLE_CIRCLE => {
             CIRCLE_ALWAYS.with(|c| c.set(s == "always"));

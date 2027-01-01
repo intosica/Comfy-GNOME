@@ -13,6 +13,8 @@ mod lora_view;
 mod maskedit;
 mod model_preview;
 mod nodesearch;
+#[cfg(test)]
+mod perf;
 mod pngmeta;
 mod prompt;
 mod registry;
@@ -84,10 +86,32 @@ fn main() -> adw::glib::ExitCode {
         return adw::glib::ExitCode::SUCCESS;
     }
     let app = adw::Application::builder().application_id(APP_ID).build();
+    // glibc gave every worker thread its own 64 MB arena and kept freed image buffers: ~6 GB
+    // swapped after a day (12-25). Few arenas + a periodic trim hands memory back.
+    unsafe { libc::mallopt(libc::M_ARENA_MAX, 2) };
+    adw::glib::timeout_add_seconds_local(60, || {
+        unsafe { libc::malloc_trim(0) };
+        adw::glib::ControlFlow::Continue
+    });
+    watch_stalls();
     app.connect_startup(|_| match_system_look());
     app.connect_activate(build_window);
     // Our flags are parsed above; GApplication would reject them as unknown options.
     app.run_with_args(&std::env::args().take(1).collect::<Vec<_>>())
+}
+
+/// `CG_STALL_DEBUG=<ms>`: report on stderr whenever the UI thread was busy for longer than that.
+fn watch_stalls() {
+    let Some(limit) = std::env::var("CG_STALL_DEBUG").ok().and_then(|v| v.parse::<u128>().ok()) else { return };
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    adw::glib::timeout_add_local_full(std::time::Duration::from_millis(5), adw::glib::Priority::HIGH, move || {
+        let gap = last.replace(std::time::Instant::now()).elapsed().as_millis();
+        if gap > limit {
+            let t = adw::glib::DateTime::now_local().ok().and_then(|d| d.format("%H:%M:%S.%f").ok()).unwrap_or_default();
+            eprintln!("[stall] {t} UI thread busy for {gap} ms");
+        }
+        adw::glib::ControlFlow::Continue
+    });
 }
 
 const CLI_HELP: &str = "\
@@ -261,6 +285,9 @@ fn build_window(app: &adw::Application) {
         let drop = adw::gtk::DropTarget::new(adw::glib::Type::INVALID, adw::gtk::gdk::DragAction::COPY);
         drop.set_types(&[adw::gtk::gdk::FileList::static_type(), adw::gtk::gdk::Texture::static_type(), String::static_type()]);
         drop.connect_drop(move |_, v, _, _| {
+            if workspace::pictures::local().is_some() {
+                return false; // our own picture let go beside the canvas: nothing to do
+            }
             let Ok(list) = v.get::<adw::gtk::gdk::FileList>() else {
                 let (ws, v) = (ws.clone(), v.clone());
                 workspace::tabmenu::defer(move || { ws.drop_value(&v, (0.0, 0.0)); });

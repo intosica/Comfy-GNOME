@@ -665,21 +665,14 @@ impl Media {
             });
         }
         holder.add_controller(click);
-        if !is_dir && !av {
-            // Drag onto a canvas. The payload is the same in-app JSON the queue rows use (a plain
-            // string travels through the platform drag unchanged, unlike a GdkFileList which the
-            // X11 backend advertises as text/uri-list and the canvas would not match); the drop
-            // reads the file and applies the usual rule: PNG metadata → workflow, else Load Image.
-            let drag = gtk::DragSource::builder().actions(gtk::gdk::DragAction::COPY).build();
+        if !is_dir {
+            // Drag onto a canvas or into any other program (see `pictures`): the selection, if this
+            // tile is part of it.
             let (me2, p2) = (self.clone(), path.to_path_buf());
-            drag.connect_prepare(move |d, _, _| {
+            let drag = self.ws.picture_source(move |_, _| {
                 let paths = if me2.sel.borrow().contains(&p2) { me2.selected_paths() } else { vec![p2.clone()] };
-                let paths: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
-                let name = paths.first().map(|p| std::path::Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()).unwrap_or_default();
-                if let Some(t) = thumb_widget.as_ref() {
-                    super::drag_icon(d, t);
-                }
-                Some(gtk::gdk::ContentProvider::for_value(&super::image_drag_payload(&paths, &name, None).to_value()))
+                let name = p2.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                Some((super::pictures::Dragged { name, paths, ..Default::default() }, thumb_widget.as_ref().and_then(|t| t.paintable())))
             });
             holder.add_controller(drag);
         }
@@ -787,6 +780,17 @@ impl Media {
             });
         }
         list.append(&loc);
+        if let [one] = &paths[..] {
+            if one.is_file() && !is_av(one) {
+                let copy = gtk::Button::with_label("Copy Image");
+                let (me, pop, q) = (self.clone(), pop.clone(), format!("file:{}", one.display()));
+                copy.connect_clicked(move |_| {
+                    pop.popdown();
+                    me.ws.copy_image(&q);
+                });
+                list.append(&copy);
+            }
+        }
         let del = gtk::Button::with_label(&format!("Delete {} Selected…", paths.len()));
         del.add_css_class("destructive-action");
         del.set_sensitive(!paths.is_empty());

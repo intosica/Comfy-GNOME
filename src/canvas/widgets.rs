@@ -242,8 +242,24 @@ fn scratch_text() -> Context {
 }
 
 /// Wrapped lines of a multiline text widget `rw` wide, exactly as `draw` lays them out.
-pub fn text_lines(text: &str, rw: f64) -> Vec<String> {
-    wrap(&scratch_text(), text, (rw - 2.0 * TEXT_INSET).max(24.0))
+///
+/// Remembered per text: wrapping measures every growing line, and each repaint (and each tile
+/// of one) asks again for the same prompts.
+pub fn text_lines(text: &str, rw: f64) -> Rc<Vec<String>> {
+    type Memo = std::collections::HashMap<(String, u64, u64), Rc<Vec<String>>>;
+    thread_local!(static MEMO: RefCell<Memo> = RefCell::default());
+    let key = (text.to_owned(), rw.to_bits(), text_scale().to_bits());
+    if let Some(l) = MEMO.with_borrow(|m| m.get(&key).cloned()) {
+        return l;
+    }
+    let lines = Rc::new(wrap(&scratch_text(), text, (rw - 2.0 * TEXT_INSET).max(24.0)));
+    MEMO.with_borrow_mut(|m| {
+        if m.len() >= 512 {
+            m.clear(); // resizing a node or typing leaves old widths and texts behind
+        }
+        m.insert(key, lines.clone());
+    });
+    lines
 }
 
 /// Total height of a multiline text widget's wrapped text, `draw`'s geometry.
@@ -414,18 +430,20 @@ pub fn fit(cr: &Context, s: &str, max: f64) -> String {
     if max <= 6.0 {
         return String::new();
     }
-    let mut chars: Vec<char> = s.chars().take((max / 3.0) as usize + 2).collect();
+    let chars: Vec<char> = s.chars().take((max / 3.0) as usize + 2).collect();
     if chars.len() == s.chars().count() && width(cr, s) <= max {
         return s.to_owned();
     }
-    while !chars.is_empty() {
-        chars.pop();
-        let t: String = chars.iter().collect::<String>() + "…";
-        if width(cr, &t) <= max {
-            return t;
-        }
+    // Longest prefix that fits with its "…": halved down to, not shortened letter by letter
+    // (every try is shaped, and pushed other strings out of the width cache).
+    let cut = |n: usize| chars[..n].iter().collect::<String>() + "…";
+    let (mut lo, mut hi) = (0, chars.len());
+    while lo < hi {
+        let mid = (lo + hi) / 2;
+        if width(cr, &cut(mid)) <= max { lo = mid + 1 } else { hi = mid }
     }
-    String::new()
+    // `lo` prefixes (0..lo) fit; the letter-by-letter version never kept every letter either.
+    if lo == 0 { String::new() } else { cut(lo - 1) }
 }
 
 fn pill(cr: &Context, r: [f64; 4], fill: u32) {
@@ -479,13 +497,13 @@ fn wrap(cr: &Context, text: &str, max: f64) -> Vec<String> {
 pub fn draw_dom_fallback(cr: &Context, w: &Widget, r: [f64; 4]) {
     let [x, y, rw, rh] = r;
     pill(cr, r, 0x222222);
-    let lines: Vec<String> = match &w.value {
+    let lines: Rc<Vec<String>> = match &w.value {
         Value::String(t) => text_lines(t, rw - 16.0),
-        Value::Array(a) => a
+        Value::Array(a) => Rc::new(a
             .iter()
             .map(|e| format!("{}  {}", if e["active"] == false { "○" } else { "●" }, e["name"].as_str().or_else(|| e["lora"].as_str()).map_or(String::new(), |n| format!("{n}  {}", e["strength"].as_f64().map_or(String::new(), |s| format!("{s:.2}"))))))
-            .collect(),
-        _ => Vec::new(),
+            .collect()),
+        _ => Rc::default(),
     };
     rgb(cr, 0x999999);
     let lh = line_h();
@@ -958,6 +976,60 @@ fn prompt_keys(tv: &gtk::TextView, keep: impl Fn() -> bool + 'static, done: impl
     tv.add_controller(keys);
 }
 
+/// Default of `ComfyGNOME.SuggestDoubleTap`: two Enters within this many ms are a double-tap.
+pub const DOUBLE_TAP_MS: u32 = 300;
+
+thread_local! {
+    static TAP_MS: Cell<u32> = const { Cell::new(DOUBLE_TAP_MS) };
+    /// `ComfyGNOME.SuggestEnter` = "break": one Enter breaks the line, a double-tap accepts.
+    static ENTER_BREAKS: Cell<bool> = const { Cell::new(false) };
+}
+
+pub fn set_suggest_enter(breaks: bool) {
+    ENTER_BREAKS.with(|c| c.set(breaks));
+}
+
+pub fn set_double_tap(ms: u32) {
+    TAP_MS.with(|c| c.set(if ms == 0 { DOUBLE_TAP_MS } else { ms.clamp(100, 1000) }));
+}
+
+/// What an Enter does while tag suggestions are (or just were) up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Enter {
+    Accept,
+    Break,
+    /// Second tap: take back what the first did, then do the other thing.
+    UndoThenBreak,
+    UndoThenAccept,
+    /// Not ours: the text view's plain line break.
+    Plain,
+}
+
+/// The first Enter acts at once (no waiting for a possible second), the second one within the
+/// double-tap time swaps its effect. `since_first`: ms since a first Enter that can be undone.
+fn enter_action(open: bool, since_first: Option<u32>, breaks: bool, tap_ms: u32) -> Enter {
+    match (since_first.filter(|ms| *ms <= tap_ms), open, breaks) {
+        (Some(_), _, false) => Enter::UndoThenBreak,
+        (Some(_), _, true) => Enter::UndoThenAccept,
+        (None, true, false) => Enter::Accept,
+        (None, true, true) => Enter::Break,
+        (None, false, _) => Enter::Plain,
+    }
+}
+
+/// The edit a first Enter made: enough to take it back if a second one follows.
+struct Tap {
+    at: std::time::Instant,
+    /// Char offset, text it removed, text it put there, cursor before.
+    from: i32,
+    old: String,
+    new: String,
+    cursor: i32,
+    items: Vec<(String, String)>,
+    tok: Option<(usize, usize, bool)>,
+    sel: usize,
+}
+
 /// Square LoRA preview shown beside the suggestions (empty unless a model provider exists).
 fn suggestion_preview(size: i32) -> gtk::Picture {
     let pic = gtk::Picture::builder()
@@ -1054,8 +1126,10 @@ fn attach_completion(tv: &gtk::TextView, comp: TextCompletion, list: &gtk::ListB
     };
 
     let hide: Rc<dyn Fn()> = {
-        let (list, items, visible, shown) = (list.clone(), items.clone(), visible.clone(), shown.clone());
+        let (list, items, visible, shown, gen, tok) = (list.clone(), items.clone(), visible.clone(), shown.clone(), gen.clone(), tok.clone());
         Rc::new(move || {
+            gen.set(gen.get() + 1); // a reply still on its way must not open it again
+            tok.replace(None);
             items.borrow_mut().clear();
             list.remove_all();
             visible.set(false);
@@ -1063,8 +1137,27 @@ fn attach_completion(tv: &gtk::TextView, comp: TextCompletion, list: &gtk::ListB
         })
     };
 
+    // Our own edits (accepting, a taken-back Enter) are not typing: they ask for nothing. Accepting
+    // a tag in front of a comma used to bring the list straight back until a space was typed.
+    let quiet = Rc::new(Cell::new(false));
+    let first: Rc<RefCell<Option<Tap>>> = Rc::default();
+    // Replace [from, to) with `new` and put the cursor behind it.
+    let splice: Rc<dyn Fn(i32, i32, &str)> = {
+        let (buf, quiet) = (buf.clone(), quiet.clone());
+        Rc::new(move |from, to, new| {
+            quiet.set(true);
+            buf.begin_user_action();
+            buf.delete(&mut buf.iter_at_offset(from), &mut buf.iter_at_offset(to));
+            buf.insert(&mut buf.iter_at_offset(from), new);
+            buf.end_user_action();
+            buf.place_cursor(&buf.iter_at_offset(from + new.chars().count() as i32));
+            quiet.set(false);
+        })
+    };
+
     let accept: Rc<dyn Fn()> = {
         let (buf, items, tok, sel, visible, prefs, hide) = (buf.clone(), items.clone(), tok.clone(), sel.clone(), visible.clone(), prefs.clone(), hide.clone());
+        let (splice, first) = (splice.clone(), first.clone());
         Rc::new(move || {
             if !visible.get() {
                 return;
@@ -1105,43 +1198,48 @@ fn attach_completion(tv: &gtk::TextView, comp: TextCompletion, list: &gtk::ListB
                 }
                 (start as i32, end as i32, repl)
             };
-            buf.begin_user_action();
-            buf.delete(&mut buf.iter_at_offset(from), &mut buf.iter_at_offset(to));
-            buf.insert(&mut buf.iter_at_offset(from), &repl);
-            buf.end_user_action();
-            buf.place_cursor(&buf.iter_at_offset(from + repl.chars().count() as i32));
+            let old = buf.text(&buf.iter_at_offset(from), &buf.iter_at_offset(to), false).to_string();
+            let tap = Tap { at: std::time::Instant::now(), from, old, new: repl.clone(), cursor, items: items.borrow().clone(), tok: *tok.borrow(), sel: sel.get() };
+            splice(from, to, &repl);
             hide();
+            *first.borrow_mut() = Some(tap);
         })
     };
 
     let query: Rc<dyn Fn()> = {
         let (buf, items, tok, gen, prefs, render) = (buf.clone(), items.clone(), tok.clone(), gen.clone(), prefs.clone(), render.clone());
         let base = comp.base.clone();
+        let (quiet, first, hide) = (quiet.clone(), first.clone(), hide.clone());
         Rc::new(move || {
+            if quiet.get() {
+                return;
+            }
+            first.take();
             let before = buf.text(&buf.start_iter(), &buf.iter_at_mark(&buf.get_insert()), false).to_string();
             let token = completion_token(&before).filter(|t| t.2 || prefs.borrow().tags);
             let Some((start, end, lora)) = token else {
-                tok.replace(None);
-                gen.set(gen.get() + 1); // drop any reply still in flight
-                items.borrow_mut().clear();
-                render();
-                return;
+                return hide();
             };
             tok.replace(Some((start, end, lora)));
             let q: String = before.chars().skip(start).take(end - start).collect();
             let g = gen.get() + 1;
             gen.set(g);
-            let (items2, render2, gen2, base2) = (items.clone(), render.clone(), gen.clone(), base.clone());
+            let (items2, render2, gen2, base2, hide2) = (items.clone(), render.clone(), gen.clone(), base.clone(), hide.clone());
             gtk::glib::timeout_add_local_once(Duration::from_millis(150), move || {
                 if gen2.get() != g {
                     return;
                 }
                 gtk::glib::spawn_future_local(async move {
+                    let typed = q.clone();
                     if let Ok(list) = gtk::gio::spawn_blocking(move || crate::api::lm_suggest(&base2, &q, lora)).await {
-                        if gen2.get() == g {
-                            *items2.borrow_mut() = list;
-                            render2();
+                        if gen2.get() != g {
+                            return;
                         }
+                        if nothing_to_add(&list, &typed) {
+                            return hide2();
+                        }
+                        *items2.borrow_mut() = list;
+                        render2();
                     }
                 });
             });
@@ -1149,16 +1247,93 @@ fn attach_completion(tv: &gtk::TextView, comp: TextCompletion, list: &gtk::ListB
     };
     let q = query.clone();
     buf.connect_changed(move |_| q());
+    // The cursor left the word (arrow keys, Home/End, a click elsewhere in the text): the list
+    // belongs to a place nobody is typing at any more.
+    {
+        let (tok, hide, quiet, first) = (tok.clone(), hide.clone(), quiet.clone(), first.clone());
+        buf.connect_cursor_position_notify(move |b| {
+            if quiet.get() {
+                return;
+            }
+            let Some(t) = *tok.borrow() else {
+                return;
+            };
+            let before = b.text(&b.start_iter(), &b.iter_at_mark(&b.get_insert()), false);
+            if completion_token(&before) != Some(t) {
+                first.take();
+                hide();
+            }
+        });
+    }
     let (acc, sel_row) = (accept.clone(), sel.clone());
+    let first3 = first.clone();
     list.connect_row_activated(move |_, row| {
         sel_row.set(row.index().max(0) as usize);
         acc();
+        first3.take(); // clicked, not entered: no double-tap to wait for
     });
     let nav = gtk::EventControllerKey::new();
     nav.set_propagation_phase(gtk::PropagationPhase::Capture);
     let (vis2, sel2, items2, prefs2, list2) = (visible.clone(), sel.clone(), items.clone(), prefs.clone(), list.clone());
-    nav.connect_key_pressed(move |_, key, _, mods| {
+    // One Enter with the list up, or the second of a double-tap; `false` = a plain line break.
+    let enter = {
+        let (buf, first, splice, hide, accept) = (buf.clone(), first.clone(), splice.clone(), hide.clone(), accept.clone());
+        let (visible, items, tok, sel, render) = (visible.clone(), items.clone(), tok.clone(), sel.clone(), render.clone());
+        move || {
+            // Only if the text is still exactly what the first Enter left.
+            let tap = first.take().filter(|t| {
+                let end = t.from + t.new.chars().count() as i32;
+                buf.iter_at_mark(&buf.get_insert()).offset() == end && buf.text(&buf.iter_at_offset(t.from), &buf.iter_at_offset(end), false) == t.new
+            });
+            let ms = tap.as_ref().map(|t| t.at.elapsed().as_millis() as u32);
+            let act = enter_action(visible.get(), ms, ENTER_BREAKS.with(Cell::get), TAP_MS.with(Cell::get));
+            if let (Enter::UndoThenBreak | Enter::UndoThenAccept, Some(t)) = (act, &tap) {
+                splice(t.from, t.from + t.new.chars().count() as i32, &t.old);
+                buf.place_cursor(&buf.iter_at_offset(t.cursor));
+            }
+            match act {
+                Enter::Plain => return false,
+                Enter::Accept => accept(),
+                Enter::UndoThenBreak => {
+                    let at = buf.iter_at_mark(&buf.get_insert()).offset();
+                    splice(at, at, "\n");
+                    hide();
+                }
+                Enter::Break => {
+                    let at = buf.iter_at_mark(&buf.get_insert()).offset();
+                    let tap = Tap { at: std::time::Instant::now(), from: at, old: String::new(), new: "\n".into(), cursor: at, items: items.borrow().clone(), tok: *tok.borrow(), sel: sel.get() };
+                    splice(at, at, "\n");
+                    hide();
+                    *first.borrow_mut() = Some(tap);
+                }
+                Enter::UndoThenAccept => {
+                    if let Some(t) = tap {
+                        *items.borrow_mut() = t.items;
+                        render(); // resets the selection
+                        tok.replace(t.tok);
+                        sel.set(t.sel);
+                        accept();
+                        first.take();
+                    }
+                }
+            }
+            true
+        }
+    };
+    let first2 = first.clone();
+    nav.connect_key_pressed(move |c, key, _, mods| {
         use gdk::Key;
+        let is_enter = matches!(key, Key::Return | Key::KP_Enter) && !mods.intersects(gdk::ModifierType::CONTROL_MASK | gdk::ModifierType::SHIFT_MASK | gdk::ModifierType::ALT_MASK);
+        if is_enter && prefs2.borrow().accept_enter {
+            if !enter() {
+                return gtk::glib::Propagation::Proceed;
+            }
+            if let Some(tv) = c.widget().and_downcast::<gtk::TextView>() {
+                tv.scroll_mark_onscreen(&tv.buffer().get_insert());
+            }
+            return gtk::glib::Propagation::Stop;
+        }
+        first2.take(); // any other key ends a double-tap
         if !vis2.get() || mods.contains(gdk::ModifierType::CONTROL_MASK) {
             return gtk::glib::Propagation::Proceed;
         }
@@ -1171,14 +1346,22 @@ fn attach_completion(tv: &gtk::TextView, comp: TextCompletion, list: &gtk::ListB
                     list2.select_row(list2.row_at_index(i as i32).as_ref());
                 }
             }
-            Key::Tab if prefs2.borrow().accept_tab => accept(),
-            Key::Return | Key::KP_Enter if prefs2.borrow().accept_enter => accept(),
+            Key::Tab if prefs2.borrow().accept_tab => {
+                accept();
+                first2.take();
+            }
             Key::Escape => hide(),
             _ => return gtk::glib::Propagation::Proceed,
         }
         gtk::glib::Propagation::Stop
     });
     tv.add_controller(nav);
+}
+
+/// The word is complete already: the only suggestion is what stands there.
+fn nothing_to_add(list: &[(String, String)], typed: &str) -> bool {
+    let norm = |s: &str| s.to_lowercase().replace('_', " ");
+    matches!(list, [(only, _)] if norm(only) == norm(typed))
 }
 
 /// Text editor; commits on close when changed.
@@ -1240,7 +1423,7 @@ pub fn edit_text(
             attach_completion(&tv, comp, &sug_list, &pic, Rc::new(|_| {}));
         }
         let hint = gtk::Label::builder()
-            .label("Ctrl+↑/↓ weight · Tab/Enter complete · Ctrl+Enter done")
+            .label(if ENTER_BREAKS.with(Cell::get) { "Ctrl+↑/↓ weight · Tab / double Enter complete · Ctrl+Enter done" } else { "Ctrl+↑/↓ weight · Tab/Enter complete · double Enter = new line · Ctrl+Enter done" })
             .xalign(0.0)
             .css_classes(["dim-label", "caption"])
             .build();
@@ -1388,9 +1571,10 @@ pub fn edit_text_inline(area: &gtk::DrawingArea, place: PlaceFn, text: &str, com
     }, move || f());
     let keys = gtk::EventControllerKey::new();
     keys.set_propagation_phase(gtk::PropagationPhase::Capture);
-    let f = finish.clone();
+    let (f, sug2) = (finish.clone(), sug.clone());
     keys.connect_key_pressed(move |_, key, _, _| {
-        if key == gdk::Key::Escape {
+        // First Esc closes the suggestions, the next one the editor.
+        if key == gdk::Key::Escape && !sug2.get_visible() {
             f();
             return gtk::glib::Propagation::Stop;
         }
@@ -1486,6 +1670,29 @@ pub fn lora_with(v: &Value, field: &str, nv: Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn enter_and_double_tap() {
+        use Enter::*;
+        // Default: one Enter accepts, a quick second one makes it a line break instead.
+        assert_eq!(enter_action(true, None, false, 300), Accept);
+        assert_eq!(enter_action(false, Some(120), false, 300), UndoThenBreak);
+        assert_eq!(enter_action(false, Some(301), false, 300), Plain, "too late: an ordinary Enter");
+        // Swapped.
+        assert_eq!(enter_action(true, None, true, 300), Break);
+        assert_eq!(enter_action(false, Some(300), true, 300), UndoThenAccept);
+        // Without suggestions Enter is just Enter, whatever the setting.
+        assert_eq!(enter_action(false, None, false, 300), Plain);
+        assert_eq!(enter_action(false, None, true, 300), Plain);
+    }
+
+    #[test]
+    fn a_finished_word_needs_no_list() {
+        let l = |v: &[&str]| v.iter().map(|s| (s.to_string(), String::new())).collect::<Vec<_>>();
+        assert!(nothing_to_add(&l(&["blue_hair"]), "Blue hair"));
+        assert!(!nothing_to_add(&l(&["blue_hair", "blue_hairband"]), "blue_hair"), "longer tags are still on offer");
+        assert!(!nothing_to_add(&l(&["blue_hair"]), "blue"));
+    }
 
     #[test]
     fn numbers_clamp_and_round() {

@@ -3,7 +3,7 @@
 // (c) 2021 Tom A. Wagner, GPL-3.0-only. Node metrics mirror ComfyUI_frontend
 // litegraph defaults (LiteGraphGlobal.ts: NODE_TITLE_HEIGHT=30, NODE_SLOT_HEIGHT=20).
 //
-//! Immediate-mode node canvas on a single `gtk::DrawingArea`.
+//! Node canvas on a single `gtk::DrawingArea`, painted into cached tiles (`tiles.rs`).
 //!
 //! Unlike Helvum (one GtkWidget per node/port), everything is painted with cairo
 //! and hit-tested in canvas space. ComfyUI graphs reach hundreds of nodes; one
@@ -11,6 +11,7 @@
 
 mod attention;
 pub mod bench;
+mod tiles;
 pub mod transform;
 pub mod text;
 pub mod widgets;
@@ -23,6 +24,8 @@ use serde_json::Value;
 use std::rc::Rc;
 use std::time::Duration;
 use transform::View;
+pub use tiles::repaint;
+use tiles::Shared;
 use widgets::{WKind, Widget, Zone};
 
 const TITLE_H: f64 = 30.0;
@@ -108,11 +111,13 @@ pub struct Overlay {
     pub mask: Option<String>,
     /// Tint where the node's own picture is transparent (Load Image after "Open in Mask Editor").
     pub alpha_mask: bool,
-    pub boxes: Vec<[f64; 4]>,
+    /// x, y, w, h and whether it is a red subtraction box.
+    pub boxes: Vec<([f64; 4], bool)>,
 }
 
-/// Box colours shared with the mask editor.
-pub const BOX_COLORS: [u32; 8] = [0xff5252, 0x40c4ff, 0xffd740, 0x69f0ae, 0xe040fb, 0xff9100, 0x18ffff, 0xb2ff59];
+/// Box colours shared with the mask editor. No red: that is CUT_COLOR's alone.
+pub const CUT_COLOR: u32 = 0xff1744;
+pub const BOX_COLORS: [u32; 8] = [0x7c4dff, 0x40c4ff, 0xffd740, 0x69f0ae, 0xe040fb, 0xff9100, 0x18ffff, 0xb2ff59];
 
 #[derive(Clone)]
 pub struct Group {
@@ -308,6 +313,8 @@ struct State {
     pointer: (f64, f64),
     /// Socket in the pointer's crosshairs `(node, out, slot)`: drawn per `ComfyGNOME.SlotHover`.
     hover: Option<(usize, bool, usize)>,
+    /// Resize corner under the pointer (is a group, index), painted brighter.
+    hot: Option<(bool, usize)>,
     /// Selected node ids (survives re-scenes: ids are stable).
     sel: HashSet<String>,
     /// Group picked by its title bar (frontend group selection → group toolbox).
@@ -463,6 +470,86 @@ impl State {
         corner.then_some(resize)
     }
 
+    /// Everything node `i` paints, outlines and badges included.
+    fn node_rect(&self, i: usize) -> [f64; 4] {
+        let n = &self.nodes[i];
+        let m = 12.0 + 6.0 / self.view.zoom;
+        [n.pos.0 - m, n.pos.1 - TITLE_H - m, n.size.0 + 2.0 * m, n.body_h() + TITLE_H + 2.0 * m]
+    }
+
+    /// Canvas rects painted by nodes `ids` and the wires on them (for [`Shared::damage`]).
+    fn reach(&self, ids: &[usize]) -> Vec<[f64; 4]> {
+        let mut out: Vec<[f64; 4]> = ids.iter().filter(|i| **i < self.nodes.len()).map(|&i| self.node_rect(i)).collect();
+        let on: HashSet<usize> = ids.iter().copied().collect();
+        for l in self.links.iter().filter(|l| on.contains(&l.from) || on.contains(&l.to)) {
+            let Some((pts, _)) = self.wire(l) else { continue };
+            for w in pts.windows(2) {
+                // Along the curve, not its bounding box: a long diagonal wire touches few tiles.
+                for q in wire_points(self.link_mode, w[0], w[1]).windows(2) {
+                    let (x, y) = (q[0].0.min(q[1].0), q[0].1.min(q[1].1));
+                    out.push([x - 12.0, y - 12.0, (q[0].0 - q[1].0).abs() + 24.0, (q[0].1 - q[1].1).abs() + 24.0]);
+                }
+            }
+        }
+        out
+    }
+
+    /// Resize corner the pointer is on: it lights up. (is a group, index)
+    fn hot_grip(&self) -> Option<(bool, usize)> {
+        let p = self.view.to_canvas(self.pointer);
+        if let Some(i) = self.grip_node(p) {
+            return Some((false, i));
+        }
+        let gl = grip(self.view.zoom);
+        self.groups.iter().rposition(|g| {
+            let u = if resize_left() { p.0 - g.rect[0] } else { g.rect[0] + g.rect[2] - p.0 };
+            let v = g.rect[1] + g.rect[3] - p.1;
+            u >= 0.0 && v >= 0.0 && u + v < gl
+        }).map(|i| (true, i))
+    }
+
+    /// Rect to repaint when `hot` lights up or goes out.
+    fn grip_rect(&self, hot: (bool, usize)) -> Option<[f64; 4]> {
+        let (left, m) = (resize_left(), grip(self.view.zoom) + 2.0);
+        let (x, y, w) = if hot.0 {
+            let g = self.groups.get(hot.1)?;
+            (g.rect[0], g.rect[1] + g.rect[3], g.rect[2])
+        } else {
+            let n = self.nodes.get(hot.1)?;
+            (n.pos.0, n.pos.1 + n.body_h(), n.size.0)
+        };
+        Some([if left { x } else { x + w } - m, y - m, 2.0 * m, 2.0 * m])
+    }
+
+    /// Subgraph brackets: they react to the pointer anywhere on them.
+    fn io_rects(&self) -> Vec<[f64; 4]> {
+        (0..self.nodes.len()).filter(|&i| self.nodes[i].io.is_some()).map(|i| self.node_rect(i)).collect()
+    }
+
+    fn sig(&self) -> Sig {
+        Sig {
+            sel: self.sel.clone(),
+            group: self.sel_group,
+            top: self.order.last().copied(),
+            rest: [self.links.len(), self.errors.len(), self.reroutes.len(), self.nodes.iter().filter(|n| n.collapsed).count()],
+        }
+    }
+
+    /// Node whose picture is under `c`, and its `/view` key: what a press there would drag out.
+    /// Live sampler frames have no file behind them.
+    fn picture_at(&self, c: (f64, f64)) -> Option<(usize, String)> {
+        if !IMAGE_DRAG.with(Cell::get) || !self.detail() {
+            return None;
+        }
+        let i = self.hit_node(c)?;
+        let n = &self.nodes[i];
+        let (r, key) = (n.img_rect?, n.images.first()?);
+        let (x, y) = (c.0 - n.pos.0, c.1 - n.pos.1);
+        let on = x >= r[0] && x <= r[0] + r[2] && y >= r[1] && y <= r[1] + r[3];
+        let loaded = matches!(self.images.get(key), Some(Some(_)));
+        (on && loaded && key.starts_with("filename=") && self.grip_node(c).is_none() && self.widget_hit(i, c).is_none()).then(|| (i, key.clone()))
+    }
+
     /// Topmost node under canvas point `p`.
     fn hit_node(&self, p: (f64, f64)) -> Option<usize> {
         self.order.iter().rev().copied().find(|&i| self.nodes[i].contains(p))
@@ -601,6 +688,43 @@ impl State {
     }
 }
 
+/// What a press can change in the scene, compared before and after it.
+#[derive(PartialEq)]
+struct Sig {
+    sel: HashSet<String>,
+    group: Option<usize>,
+    top: Option<usize>,
+    /// Counts of wires, errors, reroutes, collapsed nodes.
+    rest: [usize; 4],
+}
+
+impl Shared {
+    /// Repaint what differs from `was` (mostly: the nodes that were or are selected).
+    fn settle(&self, was: Sig) {
+        let s = self.borrow();
+        let now = s.sig();
+        if was == now {
+            return;
+        }
+        if was.rest != now.rest {
+            drop(s);
+            return self.touch();
+        }
+        let mut ids: Vec<usize> = (0..s.nodes.len()).filter(|&i| was.sel.contains(&s.nodes[i].id) != now.sel.contains(&s.nodes[i].id)).collect();
+        if was.top != now.top {
+            ids.extend(now.top); // raised above its neighbours
+        }
+        let mut d = s.reach(&ids);
+        for g in [was.group, now.group].into_iter().flatten().filter(|_| was.group != now.group) {
+            if let Some(g) = s.groups.get(g) {
+                d.push([g.rect[0] - 4.0, g.rect[1] - 4.0, g.rect[2] + 8.0, g.rect[3] + 8.0]);
+            }
+        }
+        drop(s);
+        self.damage(d);
+    }
+}
+
 /// Socket types match when identical, when either side is a wildcard, or when the
 /// input lists alternatives (`"IMAGE,MASK"`).
 pub fn compatible(out_ty: &str, in_ty: &str) -> bool {
@@ -615,10 +739,50 @@ pub fn type_color(ty: &str) -> u32 {
 
 type WidgetCb = Box<dyn Fn(&str, &str, Value, bool)>;
 
+/// A picture scaled down for the canvas: plain bytes, so a worker thread can make it. Decoding
+/// full-size renders on the UI thread froze it for every picture of a tab being opened.
+pub struct Preview {
+    w: i32,
+    h: i32,
+    data: Vec<u8>,
+}
+
+impl Preview {
+    /// Decode `bytes`, at most 512 px a side. Slow: call it from a worker.
+    pub fn decode(bytes: &[u8]) -> Option<Self> {
+        use gtk::cairo::{Context, Filter, Format, ImageSurface};
+        let tex = gdk::Texture::from_bytes(&gtk::glib::Bytes::from(bytes)).ok()?;
+        let (w, h) = (tex.width(), tex.height());
+        if w < 1 || h < 1 {
+            return None;
+        }
+        let stride = w as usize * 4;
+        let mut data = vec![0u8; stride * h as usize];
+        tex.download(&mut data, stride);
+        drop(tex);
+        let k = (512.0 / w.max(h) as f64).min(1.0);
+        if k >= 1.0 {
+            return Some(Self { w, h, data });
+        }
+        let full = ImageSurface::create_for_data(data, Format::ARgb32, w, h, stride as i32).ok()?;
+        let (tw, th) = (((w as f64 * k).round() as i32).max(1), ((h as f64 * k).round() as i32).max(1));
+        let mut small = ImageSurface::create(Format::ARgb32, tw, th).ok()?;
+        {
+            let cr = Context::new(&small).ok()?;
+            cr.scale(k, k);
+            cr.set_source_surface(&full, 0.0, 0.0).ok()?;
+            cr.source().set_filter(Filter::Best);
+            cr.paint().ok()?;
+        }
+        let data = small.data().ok()?.to_vec(); // ARGB32 rows are exactly 4 bytes per pixel
+        Some(Self { w: tw, h: th, data })
+    }
+}
+
 #[derive(Clone)]
 pub struct Canvas {
     pub area: gtk::DrawingArea,
-    state: Rc<RefCell<State>>,
+    state: Rc<Shared>,
     on_activate: Rc<RefCell<Option<Box<dyn Fn(&str, (f64, f64))>>>>,
     on_change: Rc<RefCell<Option<Box<dyn Fn()>>>>,
     on_context: Rc<RefCell<Option<Box<dyn Fn(f64, f64, Hit)>>>>,
@@ -637,10 +801,10 @@ pub struct Canvas {
 
 impl Canvas {
     pub fn new() -> Self {
-        let area = gtk::DrawingArea::builder().hexpand(true).vexpand(true).focusable(true).build();
+        let state: Rc<Shared> = Rc::default();
         let c = Self {
-            area,
-            state: Rc::default(),
+            area: tiles::Area::new(&state).upcast(),
+            state,
             on_activate: Rc::default(),
             on_change: Rc::default(),
             on_context: Rc::default(),
@@ -659,7 +823,6 @@ impl Canvas {
                 me.fit_view();
             }
         });
-        c.setup_draw();
         c.setup_input();
         c
     }
@@ -747,7 +910,7 @@ impl Canvas {
     /// Restore an explicit viewport (wins over the initial auto-fit).
     pub fn set_view(&self, zoom: f64, offset: (f64, f64)) {
         self.pending_fit.set(false);
-        let mut s = self.state.borrow_mut();
+        let mut s = self.state.quiet();
         s.view = View { zoom: zoom.clamp(transform::ZOOM_MIN, transform::ZOOM_MAX), offset };
         drop(s);
         self.area.queue_draw();
@@ -826,6 +989,8 @@ impl Canvas {
     pub fn missing_images(&self) -> Vec<String> {
         let mut s = self.state.borrow_mut();
         let want: Vec<String> = s.nodes.iter().flat_map(|n| n.images.first().cloned().into_iter().chain(n.overlay.iter().filter_map(|o| o.mask.clone())).chain(n.widgets.iter().flat_map(widgets::cloud_images))).collect();
+        // Previews no node shows any more were kept for the whole session (~1 MB each): drop them.
+        s.images.retain(|k, _| want.contains(k));
         let mut out = Vec::new();
         for k in want {
             if !s.images.contains_key(&k) {
@@ -836,29 +1001,21 @@ impl Canvas {
         out
     }
 
-    /// Decode `bytes` (downscaled to <= 512 px) as the preview for `key`.
-    pub fn put_image(&self, key: &str, bytes: &[u8]) {
-        let Ok(tex) = gdk::Texture::from_bytes(&gtk::glib::Bytes::from(bytes)) else { return };
-        let (w, h) = (tex.width(), tex.height());
-        if w < 1 || h < 1 {
-            return;
-        }
-        let stride = w as usize * 4;
-        let mut data = vec![0u8; stride * h as usize];
-        tex.download(&mut data, stride);
-        use gtk::cairo::{Filter, Format, ImageSurface};
-        let Ok(full) = ImageSurface::create_for_data(data, Format::ARgb32, w, h, stride as i32) else { return };
-        let k = (512.0 / w.max(h) as f64).min(1.0);
-        let (tw, th) = (((w as f64 * k).round() as i32).max(1), ((h as f64 * k).round() as i32).max(1));
-        let Ok(small) = ImageSurface::create(Format::ARgb32, tw, th) else { return };
-        if let Ok(cr) = gtk::cairo::Context::new(&small) {
-            cr.scale(k, k);
-            if cr.set_source_surface(&full, 0.0, 0.0).is_ok() {
-                cr.source().set_filter(Filter::Best);
-                cr.paint().ok();
-            }
-        }
-        self.state.borrow_mut().images.insert(key.to_owned(), Some(small));
+    /// Show a decoded picture ([`Preview::decode`]) wherever `key` is wanted.
+    pub fn put_image(&self, key: &str, p: Preview) {
+        let Ok(surf) = gtk::cairo::ImageSurface::create_for_data(p.data, gtk::cairo::Format::ARgb32, p.w, p.h, p.w * 4) else { return };
+        let mut s = self.state.quiet();
+        s.images.insert(key.to_owned(), Some(surf));
+        let k = key.to_owned();
+        let on: Vec<[f64; 4]> = (0..s.nodes.len())
+            .filter(|&i| {
+                let n = &s.nodes[i];
+                n.images.first() == Some(&k) || n.overlay.as_ref().is_some_and(|o| o.mask.as_ref() == Some(&k)) || n.widgets.iter().any(|w| matches!(w.kind, WKind::Cloud(..)))
+            })
+            .map(|i| s.node_rect(i))
+            .collect();
+        drop(s);
+        self.state.damage(on);
         self.area.queue_draw();
     }
 
@@ -874,13 +1031,27 @@ impl Canvas {
 
     /// Show `keys` on node `id`.
     pub fn set_node_images(&self, id: &str, keys: Vec<String>) {
-        let mut s = self.state.borrow_mut();
-        if let Some(n) = s.nodes.iter_mut().find(|n| n.id == id) {
-            n.images = keys;
-            n.relayout();
-        }
+        let mut s = self.state.quiet();
+        let Some(i) = s.nodes.iter().position(|n| n.id == id) else { return };
+        let mut d = s.reach(&[i]);
+        s.nodes[i].images = keys;
+        s.nodes[i].relayout();
+        d.extend(s.reach(&[i]));
         drop(s);
+        self.state.damage(d);
         self.area.queue_draw();
+    }
+
+    /// Picture under screen point `(x, y)`: node id, `/view` key and a thumbnail.
+    pub fn picture_at(&self, x: f64, y: f64) -> Option<(String, String, Option<gdk::Texture>)> {
+        let s = self.state.borrow();
+        let (i, key) = s.picture_at(s.view.to_canvas((x, y)))?;
+        // The press decided this is no node move (`Drag`), wire or modifier gesture.
+        if s.drag.is_some() {
+            return None;
+        }
+        let thumb = s.images.get(&key).and_then(Option::as_ref).and_then(|p| tiles::thumbnail(p, 192.0));
+        Some((s.nodes[i].id.clone(), key, thumb))
     }
 
     pub fn same(&self, o: &Canvas) -> bool {
@@ -901,7 +1072,14 @@ impl Canvas {
     }
 
     pub fn set_running(&self, id: Option<String>) {
-        self.state.borrow_mut().running = id;
+        let mut s = self.state.quiet();
+        if s.running == id {
+            return;
+        }
+        let was = std::mem::replace(&mut s.running, id);
+        let d = (0..s.nodes.len()).filter(|&i| [&was, &s.running].into_iter().flatten().any(|r| *r == s.nodes[i].id)).map(|i| s.node_rect(i)).collect();
+        drop(s);
+        self.state.damage(d);
         self.area.queue_draw();
     }
 
@@ -1193,7 +1371,7 @@ impl Canvas {
             return;
         }
         self.pending_fit.set(false);
-        let mut s = self.state.borrow_mut();
+        let mut s = self.state.quiet();
         let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
         for n in &s.nodes {
             b = [b[0].min(n.pos.0), b[1].min(n.pos.1 - TITLE_H), b[2].max(n.pos.0 + n.size.0), b[3].max(n.pos.1 + n.body_h())];
@@ -1232,7 +1410,7 @@ impl Canvas {
 
     pub fn reset_view(&self) {
         self.pending_fit.set(false);
-        self.state.borrow_mut().view = View { zoom: 1.0, offset: (40.0, 60.0) };
+        self.state.quiet().view = View { zoom: 1.0, offset: (40.0, 60.0) };
         self.area.queue_draw();
     }
 
@@ -1253,17 +1431,9 @@ impl Canvas {
     }
 
 
-    fn setup_draw(&self) {
-        let state = self.state.clone();
-        self.area.set_draw_func(move |a, cr, w, h| {
-            let s = state.borrow();
-            // First: decides which rows the page covers this frame (`implant::covers`).
-            let (rows, holes) = dom_rows(&s, w as f64, h as f64);
-            crate::implant::layout(a.upcast_ref(), rows, holes, s.view.offset, s.view.zoom);
-            let t = std::time::Instant::now();
-            draw(cr, &s, w as f64, h as f64);
-            bench::add(|p| { p.draw += bench::ms(t); });
-        });
+    /// Run `f` every frame while the canvas moves (and shortly after): for widgets placed over it.
+    pub fn follow(&self, f: impl Fn() + 'static) {
+        self.state.follow(Rc::new(f));
     }
 
     fn setup_input(&self) {
@@ -1271,7 +1441,7 @@ impl Canvas {
         let motion = gtk::EventControllerMotion::new();
         let (st, area) = (self.state.clone(), self.area.clone());
         motion.connect_motion(move |_, x, y| {
-            let mut s = st.borrow_mut();
+            let mut s = st.quiet();
             s.pointer = (x, y);
             let c = s.view.to_canvas((x, y));
             let tip = s.hit_node(c).map(|i| (i, &s.nodes[i])).map(|(i, n)| match s.widget_hit(i, c) {
@@ -1283,10 +1453,20 @@ impl Canvas {
             });
             let cur = s.cursor_at(c);
             let hov = if s.drag.is_none() { s.hit_slot(c, 9.0 / s.view.zoom) } else { None };
-            let redraw = hov != s.hover;
-            s.hover = hov;
+            let mut d: Vec<[f64; 4]> = Vec::new();
+            if hov != s.hover {
+                d.extend([hov, s.hover].into_iter().flatten().filter(|h| h.0 < s.nodes.len()).map(|h| s.node_rect(h.0)));
+                s.hover = hov;
+            }
+            let hot = s.hot_grip().filter(|_| s.drag.is_none());
+            if hot != s.hot {
+                d.extend([hot, s.hot].into_iter().flatten().filter_map(|h| s.grip_rect(h)));
+                s.hot = hot;
+            }
+            d.extend(s.io_rects().into_iter().filter(|r| c.0 >= r[0] - 40.0 && c.0 <= r[0] + r[2] + 40.0 && c.1 >= r[1] - 40.0 && c.1 <= r[1] + r[3] + 40.0));
             drop(s);
-            if redraw {
+            if !d.is_empty() {
+                st.damage(d);
                 area.queue_draw();
             }
             if area.cursor().and_then(|k| k.name()).as_deref() != cur {
@@ -1304,15 +1484,17 @@ impl Canvas {
         let (st, area) = (self.state.clone(), self.area.clone());
         scroll.connect_scroll(move |c, _, dy| {
             let ctrl = c.current_event_state().contains(gdk::ModifierType::CONTROL_MASK);
-            let mut s = st.borrow_mut();
+            let mut s = st.quiet();
             if s.scroll_text(dy, ctrl) {
                 drop(s);
+                st.touch();
                 area.queue_draw();
                 return gtk::glib::Propagation::Stop;
             }
             let p = s.pointer;
             s.view.zoom_at(p, 1.1f64.powf(-dy));
             drop(s);
+            st.zoom_step();
             area.queue_draw();
             gtk::glib::Propagation::Stop
         });
@@ -1374,7 +1556,8 @@ impl Canvas {
         {
             let drag = gtk::GestureDrag::builder().button(gdk::BUTTON_PRIMARY).build();
             let (st, area, change) = (self.state.clone(), self.area.clone(), self.on_change.clone());
-            drag.connect_drag_begin(move |g, x, y| {
+            let press = st.clone();
+            let begin = move |g: &gtk::GestureDrag, x: f64, y: f64| {
                 // Take keyboard focus from the side panels: an entry there commits on
                 // focus-out, and Delete/Ctrl+S must reach the canvas again.
                 area.grab_focus();
@@ -1386,7 +1569,7 @@ impl Canvas {
                     .current_event()
                     .map(|e| e.modifier_state().contains(gdk::ModifierType::CONTROL_MASK))
                     .unwrap_or(false);
-                let mut s = st.borrow_mut();
+                let mut s = st.quiet();
                 let (aw, ah) = (area.width() as f64, area.height() as f64);
                 if let Some(b) = banner(&s, aw).filter(|b| x >= b[0] && x <= b[0] + b[2] && y >= b[1] && y <= b[1] + b[3]) {
                     let i = ((y - b[1] - 2.0) / ERR_LINE).max(0.0) as usize;
@@ -1619,6 +1802,12 @@ impl Canvas {
                         s.sel.clear();
                         s.sel.insert(id);
                     }
+                    if !shift && !ctrl && s.picture_at(c).is_some() {
+                        s.drag = None; // the picture is dragged out instead (`Canvas::picture_at`)
+                        drop(s);
+                        area.queue_draw();
+                        return;
+                    }
                     let mut start: Vec<(usize, (f64, f64))> = s
                         .order
                         .iter()
@@ -1654,11 +1843,30 @@ impl Canvas {
                     s.sel.clear();
                     s.drag = Some(Drag::Pan { start_offset: s.view.offset });
                 }
+            };
+            drag.connect_drag_begin(move |g, x, y| {
+                let was = press.borrow().sig();
+                begin(g, x, y);
+                press.settle(was);
             });
             let (st, area) = (self.state.clone(), self.area.clone());
             drag.connect_drag_update(move |g, dx, dy| {
                 let Some((sx, sy)) = g.start_point() else { return };
-                let mut s = st.borrow_mut();
+                let shared = &st;
+                let mut s = shared.quiet();
+                // Rects to repaint: where the dragged things were, and (below) where they are.
+                let moved: Option<Vec<usize>> = match &s.drag {
+                    Some(Drag::Nodes { start, .. }) => Some(start.iter().map(|x| x.0).collect()),
+                    Some(Drag::Resize { idx, .. }) => Some(vec![*idx]),
+                    Some(Drag::Widget { node, .. }) => Some(vec![*node]),
+                    _ => None,
+                };
+                let whole = matches!(s.drag, Some(Drag::Reroute { .. } | Drag::Group { .. } | Drag::GroupResize { .. })) || moved.as_ref().is_some_and(|m| m.len() > 60);
+                let mut dirty = match (&moved, &s.drag) {
+                    (Some(m), _) if !whole => s.reach(m),
+                    (_, Some(Drag::Link(_))) => s.io_rects(),
+                    _ => Vec::new(),
+                };
                 let st = &mut *s;
                 let view = st.view;
                 if matches!(st.drag, Some(Drag::Mini)) {
@@ -1740,7 +1948,15 @@ impl Canvas {
                     }
                     Some(Drag::Mini) | None => return,
                 }
+                if let Some(m) = moved.filter(|_| !whole) {
+                    dirty.extend(s.reach(&m));
+                }
                 drop(s);
+                if whole {
+                    shared.touch();
+                } else {
+                    shared.damage(dirty);
+                }
                 area.queue_draw();
             });
             let (st, area, cb, me) = (self.state.clone(), self.area.clone(), self.on_change.clone(), self.clone());
@@ -1749,7 +1965,9 @@ impl Canvas {
                     .current_event()
                     .map(|e| e.modifier_state().contains(gdk::ModifierType::SHIFT_MASK))
                     .unwrap_or(false);
-                let mut s = st.borrow_mut();
+                let mut s = st.quiet();
+                let band = matches!(s.drag, Some(Drag::Band { .. }));
+                let link = matches!(s.drag, Some(Drag::Link(_)));
                 let r = 9.0 / s.view.zoom;
                 let mut changed = false;
                 let mut widget_act = None;
@@ -1829,6 +2047,9 @@ impl Canvas {
                     Some((n.id.clone(), n.widgets.get(w)?.key.clone(), n.widgets.get(w)?.value.clone()))
                 });
                 drop(s);
+                if changed || band || link {
+                    st.touch();
+                }
                 area.queue_draw();
                 if changed {
                     if let Some(f) = cb.borrow().as_ref() {
@@ -1852,12 +2073,12 @@ impl Canvas {
             let drag = gtk::GestureDrag::builder().button(gdk::BUTTON_MIDDLE).build();
             let st = self.state.clone();
             drag.connect_drag_begin(move |_, _, _| {
-                let mut s = st.borrow_mut();
+                let mut s = st.quiet();
                 s.drag = Some(Drag::Pan { start_offset: s.view.offset });
             });
             let (st, area) = (self.state.clone(), self.area.clone());
             drag.connect_drag_update(move |_, dx, dy| {
-                let mut s = st.borrow_mut();
+                let mut s = st.quiet();
                 if let Some(Drag::Pan { start_offset }) = s.drag {
                     s.view.offset = (start_offset.0 + dx, start_offset.1 + dy);
                     drop(s);
@@ -1865,7 +2086,7 @@ impl Canvas {
                 }
             });
             let st = self.state.clone();
-            drag.connect_drag_end(move |_, _, _| st.borrow_mut().drag = None);
+            drag.connect_drag_end(move |_, _, _| st.quiet().drag = None);
             self.area.add_controller(drag);
         }
         // Right click: report the target; the workspace shows the menu.
@@ -1915,11 +2136,14 @@ fn draw_overlay(cr: &gtk::cairo::Context, o: &Overlay, images: &HashMap<String, 
     }
     cr.set_line_width(1.5 / k);
     cr.set_font_size(11.0 / k);
-    for (i, b) in o.boxes.iter().enumerate() {
-        let c = BOX_COLORS[i % BOX_COLORS.len()];
+    for (i, (b, cut)) in o.boxes.iter().enumerate() {
+        let c = if *cut { CUT_COLOR } else { BOX_COLORS[i % BOX_COLORS.len()] };
         rgb(cr, c);
         cr.rectangle(b[0] * iw, b[1] * ih, b[2] * iw, b[3] * ih);
+        let dash = [6.0 / k, 4.0 / k];
+        cr.set_dash(if *cut { &dash } else { &[] }, 0.0);
         cr.stroke().ok();
+        cr.set_dash(&[], 0.0);
         cr.rectangle(b[0] * iw, b[1] * ih, 14.0 / k, 14.0 / k);
         cr.fill().ok();
         rgb(cr, 0x000000);
@@ -1972,6 +2196,29 @@ fn shaped(cr: &gtk::cairo::Context, shape: i64, x: f64, y: f64, w: f64, h: f64, 
         }
         _ => rounded_rect(cr, x, y, w, h, r),
     }
+}
+
+/// The title bar's outline: [`shaped`]'s top corners, square at the bottom.
+fn title_path(cr: &gtk::cairo::Context, shape: i64, x: f64, y: f64, w: f64, h: f64, r: f64) {
+    shaped(cr, if shape == 1 { 1 } else { 4 }, x, y, w, h, r);
+}
+
+/// Radius of a node body's bottom corners.
+fn corner_radius(shape: i64, r: f64) -> f64 {
+    if matches!(shape, 1 | 4) { 0.0 } else { r }
+}
+
+/// Clip to a rect rounded out to whole device pixels: those clip by bounds, others by a mask.
+fn clip_px(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64) {
+    let (a, b) = (cr.user_to_device(x, y), cr.user_to_device(x + w, y + h));
+    let out = |lo: f64| (lo + 0.01).floor();
+    let up = |hi: f64| (hi - 0.01).ceil();
+    let ((x0, y0), (x1, y1)) = match (cr.device_to_user(out(a.0), out(a.1)), cr.device_to_user(up(b.0), up(b.1))) {
+        (Ok(p), Ok(q)) => (p, q),
+        _ => ((x, y), (x + w, y + h)),
+    };
+    cr.rectangle(x0, y0, x1 - x0, y1 - y0);
+    cr.clip();
 }
 
 fn rounded_rect(cr: &gtk::cairo::Context, x: f64, y: f64, w: f64, h: f64, r: f64) {
@@ -2048,7 +2295,9 @@ fn link_path(cr: &gtk::cairo::Context, mode: i32, (ox, oy): (f64, f64), (ix, iy)
     }
 }
 
-fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
+/// The scene (background, groups, wires, nodes) as seen through `v`. Rings, bands and the HUD that
+/// follow the pointer are [`draw_top`]'s.
+fn draw(cr: &gtk::cairo::Context, s: &State, v: View, w: f64, h: f64) {
     // ponytail: cairo errors (OOM / invalid surface) are ignored with `.ok()`; nothing useful to recover.
     let pal = crate::theme::current();
     let bg = pal.comfy("bg-color", 0x202020);
@@ -2056,7 +2305,6 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
     rgb(cr, bg);
     cr.paint().ok();
 
-    let v = s.view;
     cr.save().ok();
     cr.translate(v.offset.0, v.offset.1);
     cr.scale(v.zoom, v.zoom);
@@ -2065,6 +2313,8 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
     if GRID * v.zoom >= 6.0 {
         let (x0, y0) = v.to_canvas((0.0, 0.0));
         let (x1, y1) = v.to_canvas((w, h));
+        // Unblended hairlines: spreading each over two pixels cost more than all the groups.
+        cr.set_antialias(gtk::cairo::Antialias::None);
         // Two strokes: faint minor lines, slightly brighter every 5th (litegraph-style).
         cr.set_line_width(1.0 / v.zoom);
         for (major, color) in [(false, crate::theme::mix(bg, ink, 0.027)), (true, crate::theme::mix(bg, ink, 0.063))] {
@@ -2076,11 +2326,14 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             while y <= y1 { if step(y) == major { cr.move_to(x0, y); cr.line_to(x1, y); } y += GRID; }
             cr.stroke().ok();
         }
+        cr.set_antialias(gtk::cairo::Antialias::Default);
     }
 
     let (vx0, vy0) = v.to_canvas((0.0, 0.0));
     let (vx1, vy1) = v.to_canvas((w, h));
-    let visible = |x: f64, y: f64, w: f64, h: f64| x + w >= vx0 && x <= vx1 && y + h >= vy0 && y <= vy1;
+    // Outlines, badges and shadows reach past a node's rect.
+    let pad = 12.0 + 6.0 / v.zoom;
+    let visible = |x: f64, y: f64, w: f64, h: f64| x + w + pad >= vx0 && x - pad <= vx1 && y + h + pad >= vy0 && y - pad <= vy1;
     cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
 
     let prof = bench::on();
@@ -2142,28 +2395,40 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                 if !visible(o.0.min(i.0) - half, o.1.min(i.1) - 30.0, (o.0 - i.0).abs() + 2.0 * half, (o.1 - i.1).abs() + 30.0) {
                     continue;
                 }
+                // The box of a long wire covers tiles the curve never enters.
+                if (o.0 - i.0).abs() + (o.1 - i.1).abs() > 600.0
+                    && !wire_points(s.link_mode, o, i).windows(2).any(|q| visible(q[0].0.min(q[1].0), q[0].1.min(q[1].1), (q[0].0 - q[1].0).abs(), (q[0].1 - q[1].1).abs()))
+                {
+                    continue;
+                }
                 match by_color.iter_mut().find(|(k, _)| *k == c) {
                     Some((_, v)) => v.push((o, i)),
                     None => by_color.push((c, vec![(o, i)])),
                 }
             }
         }
+        // A third of a pixel off the ideal curve is invisible under a 3 px stroke and halves the work.
+        cr.save().ok();
+        cr.set_tolerance(0.35);
+        cr.set_antialias(gtk::cairo::Antialias::Fast);
         // Dark casing under the coloured wires keeps them readable where they cross.
         rgba(cr, 0x000000, 0.45);
+        // One stroke per wire: a single path holding every wire makes cairo resolve all their
+        // mutual crossings, which was half of a big workflow's frame.
         cr.set_line_width(5.0);
         for (_, wires) in &by_color {
             for &(o, i) in wires {
                 link_path(cr, s.link_mode, o, i);
+                cr.stroke().ok();
             }
         }
-        cr.stroke().ok();
         cr.set_line_width(3.0);
         for (color, wires) in &by_color {
             rgb(cr, *color);
             for &(o, i) in wires {
                 link_path(cr, s.link_mode, o, i);
+                cr.stroke().ok();
             }
-            cr.stroke().ok();
         }
         // Wires of selected nodes: white halo, then the type colour on top.
         if !s.sel.is_empty() {
@@ -2183,6 +2448,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                 }
             }
         }
+        cr.restore().ok();
         for &((x, y), c) in &dots {
             cr.arc(x, y, REROUTE_R * 0.8, 0.0, std::f64::consts::TAU);
             rgb(cr, c);
@@ -2219,7 +2485,7 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
     }
     if prof { bench::add(|p| p.links += bench::ms(t)); }
 
-    let detail = s.detail(); // skip text when too small to read
+    let detail = v.zoom >= DETAIL_ZOOM; // skip text when too small to read
     let connected: HashSet<(usize, usize)> = s.links.iter().map(|l| (l.to, l.to_slot)).collect();
     let mut mark: Option<(usize, std::time::Instant)> = None;
     for &i in &s.order {
@@ -2276,10 +2542,13 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
 
         // Title bar
         cr.save().ok();
-        shaped(cr, n.shape, x, y - TITLE_H, nw, nh + TITLE_H, 8.0);
-        cr.clip();
         rgba(cr, if n.mode == 4 { 0x7a2a7a } else { n.color.unwrap_or_else(|| pal.lg("NODE_DEFAULT_COLOR", 0x333333)) }, alpha);
-        cr.rectangle(x, y - TITLE_H, nw, TITLE_H);
+        // The corners are part of the path: a rounded clip means a mask per node.
+        if n.flat() {
+            shaped(cr, n.shape, x, y - TITLE_H, nw, nh + TITLE_H, 8.0);
+        } else {
+            title_path(cr, n.shape, x, y - TITLE_H, nw, TITLE_H, 8.0);
+        }
         cr.fill().ok();
         if !n.flat() {
             rgba(cr, 0x000000, 0.25);
@@ -2343,24 +2612,30 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         let (gl, sx) = (grip(v.zoom), if resize_left() { -1.0 } else { 1.0 });
         let cx = if resize_left() { x } else { x + nw };
         let hot = s.grip_node(s.view.to_canvas(s.pointer)) == Some(i);
-        // Same look as the group grip, clipped to the node's rounded body so it never pokes out.
-        cr.save().ok();
-        shaped(cr, n.shape, x, y, nw, nh, 8.0);
-        cr.clip();
+        // Same look as the group grip, following the node's rounded corner so it never pokes out.
+        let r = corner_radius(n.shape, 8.0);
         rgba(cr, 0xffffff, if hot { 0.9 } else { 0.45 });
-        cr.move_to(cx, y + nh);
+        cr.new_path();
+        cr.move_to(cx, y + nh - gl);
         cr.line_to(cx - sx * gl, y + nh);
-        cr.line_to(cx, y + nh - gl);
+        if r > 0.0 && gl > r {
+            cr.line_to(cx - sx * r, y + nh);
+            if sx > 0.0 {
+                cr.arc_negative(cx - r, y + nh - r, r, 0.5 * PI, 0.0);
+            } else {
+                cr.arc(cx + r, y + nh - r, r, 0.5 * PI, PI);
+            }
+        } else if r <= 0.0 {
+            cr.line_to(cx, y + nh);
+        }
         cr.fill().ok();
-        cr.restore().ok();
         // "Add input" sockets are drawn after the clip so the ring stays whole.
         let mut add: Option<(f64, f64)> = None;
         let mut hot: Option<(f64, f64, u32, f64)> = None;
 
         // Slots
         cr.save().ok();
-        cr.rectangle(x, y, nw, nh);
-        cr.clip();
+        clip_px(cr, x, y, nw, nh);
         cr.set_font_size(12.0);
         for (out, slots) in [(false, &n.inputs), (true, &n.outputs)] {
             for (si, slot) in slots.iter().enumerate() {
@@ -2399,18 +2674,6 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                     }
                     cr.fill().ok();
                     cr.set_fill_rule(gtk::cairo::FillRule::Winding);
-                }
-                // Ring the socket a dragged wire would land in (the free end's side).
-                if let Some(Drag::Link(d)) = &s.drag {
-                    if d.out != out {
-                        let ok = if out { compatible(&slot.ty, &d.ty) } else { compatible(&d.ty, &slot.ty) };
-                        if ok && (px - d.to.0).hypot(py - d.to.1) <= 12.0 / v.zoom {
-                            rgb(cr, 0xffffff);
-                            cr.set_line_width(2.0);
-                            cr.arc(px, py, 8.5, 0.0, 2.0 * PI);
-                            cr.stroke().ok();
-                        }
-                    }
                 }
                 if shadowed { continue; }
                 rgb(cr, pal.lg("NODE_TEXT_COLOR", 0xaaaaaa));
@@ -2517,39 +2780,103 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
         bench::add(|p| { let ms = bench::ms(t); p.nodes += ms; *p.per_node.entry(s.nodes[j].id.clone()).or_default() += ms; });
     }
 
+    cr.restore().ok();
+}
+
+/// Everything that moves without the scene changing, as `(screen rect, painter)` pairs handed to
+/// `node`: rubber band, dragged wire with the socket ring it aims at, HUD, minimap frame, errors.
+fn draw_top(s: &State, w: f64, h: f64, node: impl Fn([f64; 4], &dyn Fn(&gtk::cairo::Context))) {
+    let v = s.view;
+    let canvas = |cr: &gtk::cairo::Context| {
+        cr.translate(v.offset.0, v.offset.1);
+        cr.scale(v.zoom, v.zoom);
+    };
     if let Some(Drag::Band { start, end }) = &s.drag {
-        let (x0, y0) = (start.0.min(end.0), start.1.min(end.1));
-        let (bw, bh) = ((start.0 - end.0).abs(), (start.1 - end.1).abs());
-        rgba(cr, 0x7aa2ff, 0.12);
-        cr.rectangle(x0, y0, bw, bh);
-        cr.fill().ok();
-        rgba(cr, 0x7aa2ff, 0.9);
-        cr.set_line_width(1.0 / v.zoom);
-        cr.rectangle(x0, y0, bw, bh);
-        cr.stroke().ok();
+        let (a, b) = (v.to_screen(*start), v.to_screen(*end));
+        let r = [a.0.min(b.0), a.1.min(b.1), (a.0 - b.0).abs(), (a.1 - b.1).abs()];
+        node([r[0] - 2.0, r[1] - 2.0, r[2] + 4.0, r[3] + 4.0], &|cr| {
+            rgba(cr, 0x7aa2ff, 0.12);
+            cr.rectangle(r[0], r[1], r[2], r[3]);
+            cr.fill_preserve().ok();
+            rgba(cr, 0x7aa2ff, 0.9);
+            cr.set_line_width(1.0);
+            cr.stroke().ok();
+        });
     }
 
     // Wire being dragged, on top of everything (litegraph CONNECTING_LINK_COLOR).
-    if let Some(Drag::Link(d)) = &s.drag {
-        if let Some(n) = s.nodes.get(d.node) {
+    if let Some((d, n)) = match &s.drag {
+        Some(Drag::Link(d)) => s.nodes.get(d.node).map(|n| (d, n)),
+        _ => None,
+    } {
+        let from = match d.parent.filter(|_| d.out).and_then(|p| s.reroutes.iter().find(|r| r.id == p)) {
+            Some(r) => r.pos,
+            None => n.slot_pos(d.out, d.slot),
+        };
+        let pts = wire_points(s.link_mode, from, d.to);
+        let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+        for p in pts.iter().map(|p| v.to_screen(*p)) {
+            b = [b[0].min(p.0), b[1].min(p.1), b[2].max(p.0), b[3].max(p.1)];
+        }
+        let pad = 24.0 * v.zoom.max(1.0);
+        node([b[0] - pad, b[1] - pad, b[2] - b[0] + 2.0 * pad, b[3] - b[1] + 2.0 * pad], &|cr| {
+            canvas(cr);
+            // Ring the socket the free end would land in (the side opposite the anchor).
+            if v.zoom >= DETAIL_ZOOM {
+                for n in s.nodes.iter().filter(|n| n.io.is_none() && !n.flat()) {
+                    for (si, slot) in (if d.out { &n.inputs } else { &n.outputs }).iter().enumerate() {
+                        let (px, py) = n.slot_pos(!d.out, si);
+                        let ok = if d.out { compatible(&d.ty, &slot.ty) } else { compatible(&slot.ty, &d.ty) };
+                        if ok && (px - d.to.0).hypot(py - d.to.1) <= 12.0 / v.zoom {
+                            rgb(cr, 0xffffff);
+                            cr.set_line_width(2.0);
+                            cr.new_path();
+                            cr.arc(px, py, 8.5, 0.0, 2.0 * PI);
+                            cr.stroke().ok();
+                        }
+                    }
+                }
+            }
             rgb(cr, 0xaaffaa);
             cr.set_line_width(3.0);
-            let from = match d.parent.filter(|_| d.out).and_then(|p| s.reroutes.iter().find(|r| r.id == p)) {
-                Some(r) => r.pos,
-                None => n.slot_pos(d.out, d.slot),
-            };
             link_path(cr, s.link_mode, from, d.to);
             cr.stroke().ok();
-        }
+        });
     }
-    cr.restore().ok();
 
     // HUD
-    rgb(cr, 0x777777);
-    cr.set_font_size(11.0);
-    cr.move_to(8.0, h - 8.0);
-    text::show(cr, &format!("zoom {:.0}%", v.zoom * 100.0));
+    node([0.0, h - 24.0, 120.0, 24.0], &|cr| {
+        cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
+        rgb(cr, 0x777777);
+        cr.set_font_size(11.0);
+        cr.move_to(8.0, h - 8.0);
+        text::show(cr, &format!("zoom {:.0}%", v.zoom * 100.0));
+    });
 
+    if let Some((r, [k, ox, oy])) = minimap(s, w, h) {
+        // The view as an accent frame over the (cached) minimap card.
+        node(r, &|cr| {
+            let accent = crate::theme::current().comfy("accent", 0x3584e4);
+            rounded_rect(cr, r[0], r[1], r[2], r[3], 10.0);
+            cr.clip();
+            let (cx, cy) = (-v.offset.0 / v.zoom, -v.offset.1 / v.zoom);
+            rounded_rect(cr, ox + cx * k, oy + cy * k, w / v.zoom * k, h / v.zoom * k, 3.0);
+            rgba(cr, accent, 0.14);
+            cr.fill_preserve().ok();
+            rgb(cr, accent);
+            cr.set_line_width(1.5);
+            cr.stroke().ok();
+        });
+    }
+
+    if let Some(b) = banner(s, w) {
+        node(b, &|cr| draw_banner(cr, s, b));
+    }
+}
+
+/// The minimap card without the view frame.
+fn draw_minimap(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
+    let pal = crate::theme::current();
     if let Some((r, [k, ox, oy])) = minimap(s, w, h) {
         // A floating card in the palette's menu colours: groups as tinted areas, links as hairlines,
         // nodes as rounded chips in their own colour, the view as an accent frame.
@@ -2579,8 +2906,8 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
             let (p, q) = (at(a.slot_pos(true, l.from_slot)), at(b.slot_pos(false, l.to_slot)));
             cr.move_to(p.0, p.1);
             cr.line_to(q.0, q.1);
+            cr.stroke().ok(); // one by one, like the wires above
         }
-        cr.stroke().ok();
         for n in &s.nodes {
             let (x, y) = at((n.pos.0, n.pos.1 - TITLE_H));
             let (nw, nh) = ((n.size.0 * k).max(2.0), ((n.body_h() + TITLE_H) * k).max(2.0));
@@ -2597,39 +2924,32 @@ fn draw(cr: &gtk::cairo::Context, s: &State, w: f64, h: f64) {
                 cr.stroke().ok();
             }
         }
-        let (cx, cy) = (-v.offset.0 / v.zoom, -v.offset.1 / v.zoom);
-        let vr = [ox + cx * k, oy + cy * k, w / v.zoom * k, h / v.zoom * k];
-        rgba(cr, accent, 0.14);
-        rounded_rect(cr, vr[0], vr[1], vr[2], vr[3], 3.0);
-        cr.fill_preserve().ok();
-        rgb(cr, accent);
-        cr.set_line_width(1.5);
-        cr.stroke().ok();
         cr.restore().ok();
         rgba(cr, if pal.light { 0x000000 } else { 0xffffff }, 0.12);
         cr.set_line_width(1.0);
         rounded_rect(cr, r[0] + 0.5, r[1] + 0.5, r[2] - 1.0, r[3] - 1.0, 10.0);
         cr.stroke().ok();
     }
+}
 
-    if let Some(b) = banner(s, w) {
-        rgba(cr, 0x7a1c1c, 0.92);
-        cr.rectangle(b[0], b[1], b[2], b[3]);
-        cr.fill().ok();
-        cr.set_font_size(12.0);
-        rgb(cr, 0xffffff);
-        for (i, (id, msg)) in s.errors.iter().take(ERR_SHOWN).enumerate() {
-            let title = s.nodes.iter().find(|n| &n.id == id).map_or(id.as_str(), |n| n.title.as_str());
-            cr.move_to(b[0] + 8.0, b[1] + 2.0 + (i as f64 + 0.75) * ERR_LINE);
-            text::show(cr, &widgets::fit(cr, &format!("{title}: {}", msg.lines().next().unwrap_or("")), b[2] - 44.0));
-        }
-        if s.errors.len() > ERR_SHOWN {
-            cr.move_to(b[0] + 8.0, b[1] + 2.0 + (ERR_SHOWN as f64 + 0.75) * ERR_LINE);
-            text::show(cr, &format!("+{} more", s.errors.len() - ERR_SHOWN));
-        }
-        cr.move_to(b[0] + b[2] - 20.0, b[1] + 2.0 + 0.75 * ERR_LINE);
-        text::show(cr, "✕");
+fn draw_banner(cr: &gtk::cairo::Context, s: &State, b: [f64; 4]) {
+    cr.select_font_face("Sans", gtk::cairo::FontSlant::Normal, gtk::cairo::FontWeight::Normal);
+    rgba(cr, 0x7a1c1c, 0.92);
+    cr.rectangle(b[0], b[1], b[2], b[3]);
+    cr.fill().ok();
+    cr.set_font_size(12.0);
+    rgb(cr, 0xffffff);
+    for (i, (id, msg)) in s.errors.iter().take(ERR_SHOWN).enumerate() {
+        let title = s.nodes.iter().find(|n| &n.id == id).map_or(id.as_str(), |n| n.title.as_str());
+        cr.move_to(b[0] + 8.0, b[1] + 2.0 + (i as f64 + 0.75) * ERR_LINE);
+        text::show(cr, &widgets::fit(cr, &format!("{title}: {}", msg.lines().next().unwrap_or("")), b[2] - 44.0));
     }
+    if s.errors.len() > ERR_SHOWN {
+        cr.move_to(b[0] + 8.0, b[1] + 2.0 + (ERR_SHOWN as f64 + 0.75) * ERR_LINE);
+        text::show(cr, &format!("+{} more", s.errors.len() - ERR_SHOWN));
+    }
+    cr.move_to(b[0] + b[2] - 20.0, b[1] + 2.0 + 0.75 * ERR_LINE);
+    text::show(cr, "✕");
 }
 
 const ERR_LINE: f64 = 20.0;
@@ -2690,6 +3010,15 @@ fn banner(s: &State, w: f64) -> Option<[f64; 4]> {
     let rows = s.errors.len().min(ERR_SHOWN) + usize::from(s.errors.len() > ERR_SHOWN);
     let bw = (w - 20.0).min(600.0);
     Some([(w - bw) / 2.0, 10.0, bw, rows as f64 * ERR_LINE + 4.0])
+}
+
+thread_local! {
+    static IMAGE_DRAG: Cell<bool> = const { Cell::new(true) };
+}
+
+/// `ComfyGNOME.NodeImageDrag`: dragging a node's picture takes the picture, not the node.
+pub fn set_image_drag(on: bool) {
+    IMAGE_DRAG.with(|c| c.set(on));
 }
 
 thread_local! {
@@ -2802,6 +3131,49 @@ fn mini_pan(s: &mut State, p: (f64, f64), w: f64, h: f64) {
         let (cx, cy) = ((p.0 - ox) / k, (p.1 - oy) / k);
         s.view.offset = (w / 2.0 - cx * s.view.zoom, h / 2.0 - cy * s.view.zoom);
     }
+}
+
+/// Frame costs without a display (`crate::perf`): the whole view, a pan, a node drag.
+#[cfg(test)]
+pub(crate) fn perf_draw(label: &str, nodes: Vec<Node>, links: Vec<Link>, groups: Vec<Group>, zoom: Option<f64>) {
+    let (w, h) = (1900.0, 1000.0);
+    let mut s = State { nodes, links, groups, link_mode: 2, ..Default::default() };
+    s.nodes.iter_mut().for_each(Node::relayout);
+    s.order = (0..s.nodes.len()).collect();
+    let mut b = [f64::MAX, f64::MAX, f64::MIN, f64::MIN];
+    for n in &s.nodes {
+        b = [b[0].min(n.pos.0), b[1].min(n.pos.1 - TITLE_H), b[2].max(n.pos.0 + n.size.0), b[3].max(n.pos.1 + n.body_h())];
+    }
+    let z = zoom.unwrap_or_else(|| (w / (b[2] - b[0])).min(h / (b[3] - b[1])));
+    let at = s.nodes.len() / 2;
+    let c = if zoom.is_some() { s.nodes[at].pos } else { ((b[0] + b[2]) / 2.0, (b[1] + b[3]) / 2.0) };
+    let view = |f: usize| View { zoom: z, offset: (w / 2.0 - c.0 * z + f as f64 * 9.0, h / 2.0 - c.1 * z + f as f64 * 4.0) };
+    let mut t = tiles::Tiles::default();
+    let run = |name: &str, frames: usize, f: &mut dyn FnMut(usize)| {
+        f(0);
+        let (mut sum, mut max) = (0.0, 0.0f64);
+        for i in 1..=frames {
+            let t0 = std::time::Instant::now();
+            f(i);
+            let ms = bench::ms(t0);
+            (sum, max) = (sum + ms, max.max(ms));
+        }
+        println!("  {label:<9} z {z:.2}  {name:<14} avg {:>6.2} ms   worst {max:>6.2} ms", sum / frames as f64);
+    };
+    run("full repaint", 12, &mut |i| { t.ensure(&s, i as u64 + 1, view(0), (w, h), 1.0, false); });
+    run("pan", 120, &mut |i| { t.ensure(&s, 99, view(i), (w, h), 1.0, false); });
+    let sh = Shared::default();
+    *sh.quiet() = s;
+    run("node drag", 60, &mut |i| {
+        let mut s = sh.quiet();
+        let mut d = s.reach(&[at]);
+        s.nodes[at].pos.0 += 4.0;
+        d.extend(s.reach(&[at]));
+        t.damage_for_test(d);
+        t.ensure(&s, 99, view(120), (w, h), 1.0, false);
+        let _ = i;
+    });
+    assert!(t.len() < 200);
 }
 
 #[cfg(test)]

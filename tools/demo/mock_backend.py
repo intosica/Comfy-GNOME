@@ -119,6 +119,30 @@ def name_index(filename):
 
 
 LOCK = threading.Lock()
+# Files saved through /api/userdata (`subgraphs/…`), and tags for the prompt suggestions.
+FILES = {}
+TAGS = ["1girl", "1boy", "blue_hair", "blue_eyes", "blue_dress", "blue_sky", "blonde_hair", "best_quality", "masterpiece"]
+
+
+def blueprint(name, category=None):
+    """A saved subgraph: one instance node + its definition (a VAE Decode in a box)."""
+    sid = str(uuid.uuid5(uuid.NAMESPACE_URL, name))
+    inner = dict(id=2, type="VAEDecode", pos=[0, 0], size=[210, 46], flags={}, order=0, mode=0, properties={},
+                 inputs=[dict(name="samples", type="LATENT", link=1), dict(name="vae", type="VAE", link=None)],
+                 outputs=[dict(name="IMAGE", type="IMAGE", links=[2])])
+    sg = dict(id=sid, version=1, name=name, category=category, nodes=[inner], groups=[], extra={},
+              inputNode=dict(id=-10, bounding=[-200, 0, 120, 60]), outputNode=dict(id=-20, bounding=[300, 0, 120, 60]),
+              inputs=[dict(id="a", name="samples", type="LATENT", linkIds=[1])],
+              outputs=[dict(id="b", name="IMAGE", type="IMAGE", linkIds=[2])],
+              links=[dict(id=1, origin_id=-10, origin_slot=0, target_id=2, target_slot=0, type="LATENT"),
+                     dict(id=2, origin_id=2, origin_slot=0, target_id=-20, target_slot=0, type="IMAGE")])
+    node = dict(id=1, type=sid, pos=[0, 0], size=[300, 80], flags={}, order=0, mode=0, title=name, properties={},
+                inputs=[dict(name="samples", type="LATENT", link=None)], outputs=[dict(name="IMAGE", type="IMAGE", links=[])])
+    return json.dumps(dict(revision=0, last_node_id=1, last_link_id=0, nodes=[node], links=[], version=0.4,
+                           definitions=dict(subgraphs=[sg])))
+
+
+FILES["subgraphs/Model - <(1)> Normal | <(2)> INT8.json"] = blueprint("Model - <(1)> Normal | <(2)> INT8")
 STATE = dict(pending=[], running=None, history={}, number=0, image=0, events=[])
 NOW = time.time()
 
@@ -251,6 +275,18 @@ class Handler(BaseHTTPRequestHandler):
                                        devices=[dict(name="cuda:0 NVIDIA GeForce RTX 4090", type="cuda", index=0)]))
         if p == "/object_info":
             return self.send(200, node_info())
+        if p == "/api/global_subgraphs":
+            return self.send(200, {"g1": dict(source="templates", name="Sharpen", info=dict(node_pack="comfyui"))})
+        if p == "/api/global_subgraphs/g1":
+            return self.send(200, dict(name="Sharpen", data=blueprint("Sharpen", "Image Tools/Sharpen")))
+        if p == "/api/lm/custom-words/search":
+            q = (parse_qs(u.query).get("search") or [""])[0].lower()
+            return self.send(200, dict(words=[dict(tag_name=t, category="general", post_count=1000) for t in TAGS if q in t]))
+        if p == "/api/userdata" and (parse_qs(u.query).get("dir") or [""])[0] == "subgraphs":
+            return self.send(200, [dict(path=k[10:], size=len(v), modified=1767225600) for k, v in FILES.items()])
+        if p.startswith("/api/userdata/subgraphs/"):
+            body = FILES.get(p[len("/api/userdata/"):])
+            return self.send(200, body.encode()) if body else self.send(404, {})
         if p == "/api/userdata":
             return self.send(200, [dict(path=f"{n}.json", size=4200, modified=1767225600) for n in WORKFLOWS])
         if p.startswith("/api/userdata/"):
@@ -289,6 +325,11 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200, ["easy-use", "rgthree-comfy", "comfyui-lora-manager", "KJNodes"])
         return self.send(404, dict(error="not found", path=p))
 
+    def do_DELETE(self):
+        p = unquote(urlparse(self.path).path)
+        found = FILES.pop(p[len("/api/userdata/"):], None)
+        return self.send(204 if found else 404, b"")
+
     def do_POST(self):
         p = unquote(urlparse(self.path).path)
         n = int(self.headers.get("Content-Length") or 0)
@@ -299,7 +340,12 @@ class Handler(BaseHTTPRequestHandler):
             if marker in raw:
                 start = raw.index(marker) + len(marker)
                 name = raw[start:raw.index(b'"', start)].decode("utf-8", "replace")
+            print(f"[mock] upload {name} {len(raw)}", flush=True)
             return self.send(200, dict(name=name, subfolder="", type="input"))
+        if p.startswith("/api/userdata/subgraphs/"):
+            FILES[p[len("/api/userdata/"):]] = raw.decode()
+            print(f"[mock] saved {p}", flush=True)
+            return self.send(200, {})
         body = json.loads(raw or b"{}")
         if p == "/prompt":
             with LOCK:
@@ -344,7 +390,17 @@ if __name__ == "__main__":
     ap.add_argument("--port", type=int, default=8199)
     ap.add_argument("--step", type=float, default=STEP, help="seconds per simulated sampler step")
     ap.add_argument("--settings", default="{}", help="JSON object merged into /api/settings (palette, Comfy-GNOME keys…)")
+    ap.add_argument("--subgraphs", help="folder of real subgraph blueprints to serve as the user's library")
+    ap.add_argument("--history", type=int, default=0, help="extra finished runs (list performance)")
     a = ap.parse_args()
+    for n in range(a.history):
+        pid = str(uuid.UUID(int=10**9 + n))
+        end = NOW - 86400 * 3 - (a.history - n) * 60
+        STATE["history"] = {pid: history_entry(pid, -n, [n + 1], end - 20, end), **STATE["history"]}
+    if a.subgraphs:
+        FILES.clear()
+        FILES.update({f"subgraphs/{n}": open(os.path.join(a.subgraphs, n), encoding="utf-8").read()
+                      for n in os.listdir(a.subgraphs) if n.endswith(".json")})
     STEP = a.step
     SETTINGS.update(json.loads(a.settings))
     threading.Thread(target=worker, daemon=True).start()

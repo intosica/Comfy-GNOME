@@ -84,9 +84,9 @@ impl Canvas {
         let done = RefCell::new(Some(done));
         let cur: RefCell<Option<(&'static str, f64, Move, Instant)>> = RefCell::new(None);
         let phases = RefCell::new(phases);
-        let finish = move |st: &Rc<RefCell<super::State>>, out: &Rc<RefCell<Vec<Phase>>>| {
+        let finish = move |st: &Rc<super::Shared>, out: &Rc<RefCell<Vec<Phase>>>| {
             ACC.with_borrow_mut(|a| *a = None);
-            st.borrow_mut().view = keep;
+            st.quiet().view = keep;
             if let Some(f) = done.borrow_mut().take() {
                 f(std::mem::take(&mut *out.borrow_mut()));
             }
@@ -120,7 +120,7 @@ impl Canvas {
             // per frame, which would push fps past the display rate.
             add(|p| p.frames += 1);
             let (_, _, mv, t0) = cur.as_ref().unwrap();
-            st.borrow_mut().view = mv(t0.elapsed().as_secs_f64());
+            st.quiet().view = mv(t0.elapsed().as_secs_f64());
             a.queue_draw();
             gtk::glib::ControlFlow::Continue
         });

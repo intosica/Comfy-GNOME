@@ -240,7 +240,10 @@ impl Ui {
             let reg = self.ws.registry.borrow();
             for d in s.c.displayed(&reg).into_iter().take(MAX_ROWS) {
                 names.push(d.name.clone());
-                self.list.append(&result_row(d, &query));
+                let row = result_row(d, &query);
+                let (dlg, me) = (self.dlg.clone(), Rc::downgrade(self));
+                self.ws.blueprint_menu(&row, &d.name, dlg, Rc::new(move || me.upgrade().iter().for_each(|u| u.refresh_results())));
+                self.list.append(&row);
             }
         }
         if names.is_empty() {

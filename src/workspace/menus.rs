@@ -264,6 +264,8 @@ impl Workspace {
             e.push(item("Unpack Subgraph", self.act(doc, move |w, d| w.unpack(d, &i))));
             let i = id.clone();
             e.push(item("Open Subgraph", self.act(doc, move |w, d| w.open_node(d, &i))));
+            let i = id.clone();
+            e.push(item_i("cg-document-save-symbolic", "Add Subgraph to Library", true, self.act(doc, move |w, d| w.publish_subgraph(d, &i))));
         } else if has_def {
             let i = id.clone();
             e.push(item_i("cg-view-refresh-symbolic", "Reload Node", true, self.act(doc, move |w, d| w.recreate(d, &i, true))));
@@ -412,6 +414,10 @@ impl Workspace {
         // previews costs nothing.
         if let Some(k) = doc.borrow().canvas.node_image(&id).filter(|k| !k.starts_with("live:")) {
             e.push(item("Copy Image", self.act(doc, move |w, _| w.copy_image(&k))));
+        }
+        if self.upload_slot(doc, &id).is_some() {
+            let i = id.clone();
+            e.push(item_i("", "Paste Image", self.clipboard_has_image(), self.act(doc, move |w, d| w.paste_image(d, Some(i.clone()), None))));
         }
         e.push(Entry::Line);
         let s = ids.clone();
@@ -590,26 +596,6 @@ impl Workspace {
             }
         }
         self.edited(doc);
-    }
-
-    /// Put the full-size picture behind a `/view` key on the system clipboard.
-    fn copy_image(&self, key: &str) {
-        let Some(client) = self.client.borrow().clone() else { return };
-        let key = key.split('&').filter(|p| !p.starts_with("preview=")).collect::<Vec<_>>().join("&");
-        let me = self.clone();
-        glib::spawn_future_local(async move {
-            match gio::spawn_blocking(move || client.view_query(&key)).await {
-                Ok(Ok(bytes)) => match gtk::gdk::Texture::from_bytes(&glib::Bytes::from_owned(bytes)) {
-                    Ok(t) => {
-                        me.root.clipboard().set_texture(&t);
-                        me.append_log("[image] copied to the clipboard");
-                    }
-                    Err(e) => me.append_log(&format!("[image] copy failed: {e}")),
-                },
-                Ok(Err(e)) => me.append_log(&format!("[image] copy failed: {e}")),
-                Err(_) => {}
-            }
-        });
     }
 
     /// `(name, value)` of each value widget on node `id`.
@@ -988,8 +974,11 @@ impl Workspace {
                 }).collect())
             }));
         }
+        if self.clipboard_has_image() {
+            e.push(item("Paste Image\tCtrl+V", self.act(doc, move |w, d| w.paste_image(d, None, Some(pos)))));
+        }
         let has_clip = CLIP.with_borrow(Option::is_some);
-        e.push(item_i("", "Paste\tCtrl+V", has_clip, self.act(doc, move |w, d| w.paste(d, Some(pos)))));
+        e.push(item_i("", if self.clipboard_has_image() { "Paste Nodes" } else { "Paste\tCtrl+V" }, has_clip, self.act(doc, move |w, d| w.paste(d, Some(pos)))));
         let outs = {
             let d = doc.borrow();
             let reg = self.registry.borrow();
@@ -1304,6 +1293,7 @@ impl Workspace {
         };
         if !clip.nodes.is_empty() || !clip.groups.is_empty() {
             CLIP.set(Some(clip));
+            self.claim_clipboard();
         }
     }
 
@@ -1385,12 +1375,12 @@ impl Workspace {
 
         {
             let (cv, bar2, chip2) = (canvas.clone(), bar.clone(), chip.clone());
-            canvas.area.add_tick_callback(move |_, _| {
+            canvas.follow(move || {
                 let Some((x, y, w, c)) = cv.group_box() else {
                     if bar2.is_visible() {
                         bar2.set_visible(false);
                     }
-                    return glib::ControlFlow::Continue;
+                    return;
                 };
                 let c = c.unwrap_or(0x3f789e);
                 if c != shown.get() {
@@ -1410,7 +1400,6 @@ impl Workspace {
                 if !bar2.is_visible() {
                     bar2.set_visible(true);
                 }
-                glib::ControlFlow::Continue
             });
         }
         bar.upcast()
