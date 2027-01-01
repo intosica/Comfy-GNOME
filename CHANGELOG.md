@@ -6,7 +6,7 @@ versioning follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 The project is in **beta**: the `0.x` versions may change saved behaviour between releases, `1.0.0` is the first
 version that promises stability.
 
-## [Unreleased]
+## [0.2.0-beta.22] - 2027-01-01
 
 ### Added
 - Subgraph library: your saved subgraphs (`user/default/subgraphs`, shared with the web UI) and the blueprints ComfyUI and node packs ship are listed in the node search and the Node Library, and insert as independent copies. **Add Subgraph to Library** (node menu, or the save button in the selection toolbar) stores one; right-click yours in a list to edit or delete it.
